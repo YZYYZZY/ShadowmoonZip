@@ -80,6 +80,7 @@ interface Progress {
   name: string;
   bytes: number;
   elapsedMs: number;
+  dest: string;
 }
 
 type Status = "ready" | "busy" | "done" | "fail";
@@ -152,6 +153,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   const [mark, setMark] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
+  const [liveDest, setLiveDest] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [peek, setPeek] = useState<PeekData | null>(null);
 
@@ -169,7 +171,9 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
     if (!isShell()) return;
     let off: (() => void) | undefined;
     listen<Progress>(EVT, (e) => {
-      if (e.payload.phase === "extract") setProgress(e.payload);
+      if (e.payload.phase !== "extract") return;
+      setProgress(e.payload);
+      if (e.payload.dest) setLiveDest(e.payload.dest);
     })
       .then((fn) => {
         off = fn;
@@ -249,7 +253,8 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   const extractOne = useCallback(
     async (item: Item, only?: number[], openAfter = false) => {
       if (item.status === "busy" || !isShell()) return;
-      setProgress({ phase: "extract", done: 0, total: 0, name: "", bytes: 0, elapsedMs: 0 });
+      setProgress({ phase: "extract", done: 0, total: 0, name: "", bytes: 0, elapsedMs: 0, dest: "" });
+      setLiveDest(null);
       setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: "busy", error: undefined } : i)));
       try {
         const report = await invoke<ExtractReport>("extract_archive", {
@@ -294,6 +299,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
         notify("bad", t("解压失败：{msg}", { msg }));
       } finally {
         setProgress(null);
+        setLiveDest(null);
       }
     },
     [conflict, enc, fixedDest, flatten, notify, t, td]
@@ -622,19 +628,19 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                   </div>
                   <span className={`pill ${i.status}`}>{statusLabel(i)}</span>
                   <div className="item-act">
-                    {i.status === "done" && i.report && (
+                    {(i.status === "done" && i.report) || (isBusy && liveDest) ? (
                       <button
-                        className="icon-btn"
-                        title={t("打开目录")}
+                        className={`icon-btn${isBusy ? " live" : ""}`}
+                        title={isBusy ? t("打开目录（解压中也可打开）") : t("打开目录")}
                         aria-label={t("打开目录")}
                         onClick={(e) => {
                           e.stopPropagation();
-                          void openFolder(i.report!.dest);
+                          void openFolder(i.report?.dest ?? liveDest ?? "");
                         }}
                       >
                         <FolderOpenIcon />
                       </button>
-                    )}
+                    ) : null}
                     {isBusy ? (
                       <button
                         className="icon-btn"

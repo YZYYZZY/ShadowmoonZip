@@ -110,12 +110,15 @@ struct Progress {
     name: String,
     bytes: u64,
     elapsed_ms: u64,
+    /// 目标目录：解压一开始就有值，界面可立刻「打开目录」看到文件陆续出现。
+    dest: String,
 }
 
 struct Tick<'a> {
     app: Option<&'a AppHandle>,
     phase: &'static str,
     total: u64,
+    dest: Option<String>,
     done: AtomicU64,
     bytes: AtomicU64,
     started: Instant,
@@ -139,6 +142,7 @@ impl<'a> Tick<'a> {
             app,
             phase,
             total,
+            dest: None,
             done: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             started: Instant::now(),
@@ -157,6 +161,7 @@ impl<'a> Tick<'a> {
                 name: name.to_string(),
                 bytes: self.bytes.load(Ordering::Relaxed),
                 elapsed_ms: self.started.elapsed().as_millis() as u64,
+                dest: self.dest.clone().unwrap_or_default(),
             },
         );
     }
@@ -191,6 +196,13 @@ impl<'a> Tick<'a> {
             drop(last);
             self.emit(name);
         }
+    }
+
+    /// 挂上目标目录并立刻补发一次，让界面在第一个文件之前就能打开目录。
+    fn with_dest(mut self, dest: String) -> Self {
+        self.dest = Some(dest);
+        self.emit("");
+        self
     }
 
     fn finish(&self) {
@@ -926,7 +938,8 @@ fn extract_archive(
                     Some(Job { index: e.index, name, size: e.size, legacy: e.legacy, is_dir: e.is_dir })
                 })
                 .collect();
-            let tick = Tick::new(&app, "extract", jobs.iter().filter(|j| !j.is_dir).count() as u64);
+            let tick = Tick::new(&app, "extract", jobs.iter().filter(|j| !j.is_dir).count() as u64)
+                .with_dest(root.to_string_lossy().to_string());
             let (f, b, s, fx, w) = run_zip_jobs(&p, &jobs, &root, skip, &ctl.cancel, &tick)?;
             tick.finish();
             (f, b, s, fx, w)
@@ -943,7 +956,8 @@ fn extract_archive(
             } else {
                 None
             };
-            let tick = Tick::new(&app, "extract", total.unwrap_or(0));
+            let tick = Tick::new(&app, "extract", total.unwrap_or(0))
+                .with_dest(root.to_string_lossy().to_string());
             let (f, b, s, fx) = run_tar_stream(
                 &p,
                 &root,
@@ -963,7 +977,7 @@ fn extract_archive(
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".into());
-            let tick = Tick::new(&app, "extract", 1);
+            let tick = Tick::new(&app, "extract", 1).with_dest(root.to_string_lossy().to_string());
             let file = fs::File::open(&p).map_err(|e| format!("无法打开：{e}"))?;
             let mut dec = flate2::read::GzDecoder::new(BufReader::with_capacity(IO_BUF, file));
             let out = safe_join(&root, &inner)?;

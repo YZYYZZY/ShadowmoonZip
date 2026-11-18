@@ -1046,3 +1046,30 @@ body {
   color: var(--sm-fg-2);
   background: var(--sm-hover-2);
 }
+
+/* ---------- 解压中即可打开目录 ---------- */
+.icon-btn.live {
+  position: relative;
+  color: var(--sm-gold);
+  border-color: var(--sm-gold-line);
+  background: var(--sm-gold-a04);
+}
+
+.icon-btn.live:hover { background: var(--sm-gold-a08); }
+
+.icon-btn.live::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--sm-gold);
+  animation: live-pulse 1.6s var(--sm-ease) infinite;
+}
+
+@keyframes live-pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.75); }
+  50% { opacity: 1; transform: scale(1); }
+}
