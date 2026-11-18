@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
-    io::{BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -108,26 +108,42 @@ struct Progress {
     done: u64,
     total: u64,
     name: String,
+    bytes: u64,
+    elapsed_ms: u64,
 }
 
 struct Tick<'a> {
     app: Option<&'a AppHandle>,
     phase: &'static str,
     total: u64,
-    done: u64,
-    last: Instant,
+    done: AtomicU64,
+    bytes: AtomicU64,
+    started: Instant,
+    last: Mutex<Instant>,
 }
 
 impl<'a> Tick<'a> {
     fn new(app: &'a AppHandle, phase: &'static str, total: u64) -> Self {
-        let t = Tick { app: Some(app), phase, total, done: 0, last: Instant::now() - Duration::from_secs(5) };
+        let t = Tick::build(Some(app), phase, total);
         t.emit("");
         t
     }
 
     #[allow(dead_code)]
     fn quiet(phase: &'static str, total: u64) -> Tick<'static> {
-        Tick { app: None, phase, total, done: 0, last: Instant::now() }
+        Tick::build(None, phase, total)
+    }
+
+    fn build(app: Option<&'a AppHandle>, phase: &'static str, total: u64) -> Self {
+        Tick {
+            app,
+            phase,
+            total,
+            done: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            started: Instant::now(),
+            last: Mutex::new(Instant::now() - Duration::from_secs(5)),
+        }
     }
 
     fn emit(&self, name: &str) {
@@ -136,26 +152,52 @@ impl<'a> Tick<'a> {
             EVT_PROGRESS,
             Progress {
                 phase: self.phase.to_string(),
-                done: self.done,
+                done: self.done.load(Ordering::Relaxed),
                 total: self.total,
                 name: name.to_string(),
+                bytes: self.bytes.load(Ordering::Relaxed),
+                elapsed_ms: self.started.elapsed().as_millis() as u64,
             },
         );
     }
 
-    fn tick(&mut self, name: &str) {
-        self.done += 1;
-        if self.last.elapsed() >= Duration::from_millis(70) || self.done >= self.total {
-            self.last = Instant::now();
+    /// 完成一条（n = 该条目的字节数）。多线程下由节流锁串行化上报。
+    fn bump(&self, name: &str, n: u64) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 0 {
+            self.bytes.fetch_add(n, Ordering::Relaxed);
+        }
+        let finished = self.total > 0 && done >= self.total;
+        if !finished {
+            let Ok(mut last) = self.last.lock() else { return };
+            if last.elapsed() < Duration::from_millis(70) {
+                return;
+            }
+            *last = Instant::now();
+        } else if let Ok(mut last) = self.last.lock() {
+            *last = Instant::now();
+        }
+        self.emit(name);
+    }
+
+    fn tick(&self, name: &str) {
+        self.bump(name, 0);
+    }
+
+    fn touch(&self, name: &str) {
+        let Ok(mut last) = self.last.lock() else { return };
+        if last.elapsed() >= Duration::from_millis(120) {
+            *last = Instant::now();
+            drop(last);
             self.emit(name);
         }
     }
 
-    fn touch(&mut self, name: &str) {
-        if self.last.elapsed() >= Duration::from_millis(120) {
-            self.last = Instant::now();
-            self.emit(name);
+    fn finish(&self) {
+        if self.total > 0 {
+            self.done.store(self.total, Ordering::Relaxed);
         }
+        self.emit("");
     }
 }
 
@@ -577,6 +619,13 @@ fn unique_dir(d: &Path) -> PathBuf {
 
 /* ================= 解压 ================= */
 
+/// 单块读写缓冲：8 KB（std::io::copy 默认）→ 256 KB，显著减少系统调用。
+const IO_BUF: usize = 256 * 1024;
+/// 预分配阈值：超过这个大小先 set_len 占位，减少文件扩展开销。
+const PREALLOC_MIN: u64 = 4 * 1024 * 1024;
+/// 最大工作线程数（再高对磁盘无益，反而抖动）。
+const MAX_WORKERS: usize = 8;
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExtractReport {
@@ -586,77 +635,241 @@ struct ExtractReport {
     skipped: u64,
     fixed_names: u64,
     elapsed_ms: u64,
+    threads: u64,
 }
 
-struct Ctx<'a> {
-    root: &'a Path,
+struct Job {
+    index: usize,
+    name: String,
+    size: u64,
+    legacy: bool,
+    is_dir: bool,
+}
+
+/// 智能解压：剥掉包裹目录；返回 None 表示该条目跳过。
+fn strip_wrapper(name: &str, wrapper: Option<&str>) -> Option<String> {
+    let name = name.trim_end_matches('/');
+    let Some(w) = wrapper else { return Some(name.to_string()) };
+    if name == w {
+        return None;
+    }
+    let prefix = format!("{w}/");
+    Some(name.strip_prefix(&prefix).unwrap_or(name).to_string())
+}
+
+/// 大块复制到磁盘。cap 随条目大小自适应，小文件不浪费内存。
+fn write_stream(reader: &mut dyn Read, out: &Path, size: u64) -> Result<u64, String> {
+    let file = fs::File::create(out).map_err(|e| format!("写入失败：{e}"))?;
+    if size >= PREALLOC_MIN {
+        let _ = file.set_len(size);
+    }
+    let cap = size.clamp(8 * 1024, IO_BUF as u64) as usize;
+    let mut writer = BufWriter::with_capacity(cap, file);
+    let mut buf = vec![0u8; cap];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| format!("读取失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| format!("写入失败：{e}"))?;
+        total += n as u64;
+    }
+    writer.flush().map_err(|e| format!("写入失败：{e}"))?;
+    Ok(total)
+}
+
+fn ensure_dir(cache: &mut HashSet<PathBuf>, dir: &Path) -> Result<(), String> {
+    if cache.contains(dir) {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    cache.insert(dir.to_path_buf());
+    Ok(())
+}
+
+fn worker_count(jobs: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    cpus.min(MAX_WORKERS).min(jobs.max(1)).max(1)
+}
+
+/// zip 解压：多线程各持一个 ZipArchive，按步长交错分配条目。
+fn run_zip_jobs(
+    p: &Path,
+    jobs: &[Job],
+    root: &Path,
     skip: bool,
-    only: Option<&'a HashSet<usize>>,
-    flatten: Option<&'a str>,
-    cancel: &'a AtomicBool,
-    tick: Tick<'a>,
-    files: u64,
-    bytes: u64,
-    skipped: u64,
-    fixed: u64,
+    cancel: &AtomicBool,
+    tick: &Tick,
+) -> Result<(u64, u64, u64, u64, u64), String> {
+    if jobs.is_empty() {
+        return Ok((0, 0, 0, 0, 0));
+    }
+
+    // 先建好全部目录，避免并发写盘时争抢创建
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
+    for j in jobs {
+        let target = safe_join(root, &j.name)?;
+        if j.is_dir {
+            ensure_dir(&mut dirs, &target)?;
+        } else if let Some(parent) = target.parent() {
+            ensure_dir(&mut dirs, parent)?;
+        }
+    }
+
+    let workers = worker_count(jobs.len());
+    if workers == 1 {
+        let (f, b, s, fx) = zip_slice(p, jobs, root, skip, cancel, tick, 0, 1)?;
+        return Ok((f, b, s, fx, 1));
+    }
+
+    let mut agg = (0u64, 0u64, 0u64, 0u64);
+    let mut first_err: Option<String> = None;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|tid| scope.spawn(move || zip_slice(p, jobs, root, skip, cancel, tick, tid, workers)))
+            .collect();
+        for h in handles {
+            match h.join() {
+                Ok(Ok((f, b, s, fx))) => {
+                    agg.0 += f;
+                    agg.1 += b;
+                    agg.2 += s;
+                    agg.3 += fx;
+                }
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("解压线程异常退出".to_string());
+                    }
+                }
+            }
+        }
+    });
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok((agg.0, agg.1, agg.2, agg.3, workers as u64))
 }
 
-impl Ctx<'_> {
-    fn live(&self) -> Result<(), String> {
-        if self.cancel.load(Ordering::SeqCst) {
-            Err("已取消".into())
-        } else {
-            Ok(())
+#[allow(clippy::too_many_arguments)]
+fn zip_slice(
+    p: &Path,
+    jobs: &[Job],
+    root: &Path,
+    skip: bool,
+    cancel: &AtomicBool,
+    tick: &Tick,
+    tid: usize,
+    stride: usize,
+) -> Result<(u64, u64, u64, u64), String> {
+    let file = fs::File::open(p).map_err(|e| format!("无法打开：{e}"))?;
+    let mut archive = zip::ZipArchive::new(BufReader::with_capacity(IO_BUF, file))
+        .map_err(|e| format!("读取失败：{e}"))?;
+    let (mut files, mut bytes, mut skipped, mut fixed) = (0u64, 0u64, 0u64, 0u64);
+    let mut i = tid;
+    while i < jobs.len() {
+        let job = &jobs[i];
+        i += stride;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
         }
+        if job.is_dir {
+            continue;
+        }
+        let out = safe_join(root, &job.name)?;
+        if skip && out.exists() {
+            skipped += 1;
+            tick.bump(&job.name, 0);
+            continue;
+        }
+        let mut zf = archive.by_index(job.index).map_err(|e| format!("读取失败：{e}"))?;
+        let n = write_stream(&mut zf, &out, job.size)?;
+        files += 1;
+        bytes += n;
+        if job.legacy {
+            fixed += 1;
+        }
+        tick.bump(&job.name, n);
     }
+    Ok((files, bytes, skipped, fixed))
+}
 
-    fn wanted(&self, index: usize) -> bool {
-        match self.only {
-            Some(set) => set.contains(&index),
-            None => true,
-        }
-    }
+/// tar / tar.gz：单遍流式解压（不再先扫一遍），写到磁盘时按需建目录。
+#[allow(clippy::too_many_arguments)]
+fn run_tar_stream(
+    p: &Path,
+    root: &Path,
+    skip: bool,
+    only: Option<&HashSet<usize>>,
+    flatten: Option<&str>,
+    mode: EncMode,
+    gz: bool,
+    cancel: &AtomicBool,
+    tick: &Tick,
+) -> Result<(u64, u64, u64, u64), String> {
+    let file = fs::File::open(p).map_err(|e| format!("无法打开：{e}"))?;
+    let reader: Box<dyn Read> = if gz {
+        Box::new(flate2::read::GzDecoder::new(BufReader::with_capacity(IO_BUF, file)))
+    } else {
+        Box::new(BufReader::with_capacity(IO_BUF, file))
+    };
+    let mut archive = tar::Archive::new(reader);
+    archive.set_preserve_permissions(false);
+    let mut dirs: HashSet<PathBuf> = HashSet::new();
+    let (mut files, mut bytes, mut skipped, mut fixed) = (0u64, 0u64, 0u64, 0u64);
 
-    /// 按「智能解压」剥掉包裹目录；返回 None 表示该条目跳过。
-    fn map_name(&self, name: &str) -> Option<String> {
-        let name = name.trim_end_matches('/');
-        let Some(w) = self.flatten else { return Some(name.to_string()) };
-        if name == w {
-            return None;
+    for (idx, entry) in archive.entries().map_err(|e| format!("读取失败：{e}"))?.enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
         }
-        let prefix = format!("{w}/");
-        Some(name.strip_prefix(&prefix).unwrap_or(name).to_string())
-    }
+        let mut entry = entry.map_err(|e| format!("读取失败：{e}"))?;
+        let size = entry.size();
+        let is_dir = entry.header().entry_type().is_dir();
+        let (decoded, legacy) = decode_name(entry.path_bytes().as_ref(), mode);
+        let name = decoded.trim_end_matches('/').to_string();
 
-    fn write_file(&mut self, name: &str, size: u64, legacy: bool, reader: &mut dyn Read) -> Result<(), String> {
-        let out_path = safe_join(self.root, name)?;
-        if self.skip && out_path.exists() {
-            self.skipped += 1;
-            return Ok(());
+        if let Some(set) = only {
+            if !set.contains(&idx) {
+                tick.touch(&name);
+                continue;
+            }
         }
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        let Some(mapped) = strip_wrapper(&name, flatten) else {
+            tick.touch(&name);
+            continue;
+        };
+        let out = safe_join(root, &mapped)?;
+        if is_dir {
+            ensure_dir(&mut dirs, &out)?;
+            tick.tick(&name);
+            continue;
         }
-        let mut out = fs::File::create(&out_path).map_err(|e| format!("写入失败：{e}"))?;
-        std::io::copy(reader, &mut out).map_err(|e| format!("写入失败：{e}"))?;
-        self.files += 1;
-        self.bytes += size;
+        if skip && out.exists() {
+            skipped += 1;
+            tick.bump(&name, 0);
+            continue;
+        }
+        if let Some(parent) = out.parent() {
+            ensure_dir(&mut dirs, parent)?;
+        }
+        let n = write_stream(&mut entry, &out, size)?;
+        files += 1;
+        bytes += n;
         if legacy {
-            self.fixed += 1;
+            fixed += 1;
         }
-        Ok(())
+        tick.bump(&name, n);
     }
-
-    fn mkdir(&self, name: &str) -> Result<(), String> {
-        if name.is_empty() {
-            return Ok(());
-        }
-        let dir = safe_join(self.root, name)?;
-        fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败：{e}"))
-    }
+    Ok((files, bytes, skipped, fixed))
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn extract_archive(
     app: AppHandle,
     ctl: State<ZipCtl>,
@@ -666,6 +879,8 @@ fn extract_archive(
     only: Option<Vec<usize>>,
     flatten: Option<bool>,
     encoding: Option<String>,
+    wrapper: Option<String>,
+    total: Option<u64>,
 ) -> Result<ExtractReport, String> {
     let p = PathBuf::from(&path);
     if !p.is_file() {
@@ -673,13 +888,10 @@ fn extract_archive(
     }
     let kind = ArchiveKind::from_path(&p).ok_or_else(|| "不是支持的压缩格式".to_string())?;
     let policy = conflict.unwrap_or_else(|| "auto".into());
+    let skip = policy == "skip";
     let mode = EncMode::from_arg(encoding);
+    let want_flatten = flatten.unwrap_or(false);
     ctl.cancel.store(false, Ordering::SeqCst);
-
-    // 全量扫描（不截断）：名字、包裹目录、总条目数都要准
-    let scan = scan_archive(&p, kind, mode, usize::MAX)?;
-    let wrapper = wrapper_of(&scan.entries);
-    let use_flatten = flatten.unwrap_or(false) && wrapper.is_some();
 
     let root = match dest {
         Some(d) if !d.trim().is_empty() => {
@@ -695,133 +907,88 @@ fn extract_archive(
         }
     };
 
-    let only_set: Option<HashSet<usize>> = only
-        .filter(|v| !v.is_empty())
-        .map(|v| v.into_iter().collect());
-    let total = match &only_set {
-        Some(set) => set.len() as u64,
-        None => scan.count.max(1),
-    };
-
+    let only_set: Option<HashSet<usize>> = only.filter(|v| !v.is_empty()).map(|v| v.into_iter().collect());
     let start = Instant::now();
-    let mut ctx = Ctx {
-        root: &root,
-        skip: policy == "skip",
-        only: only_set.as_ref(),
-        flatten: if use_flatten { wrapper.as_deref() } else { None },
-        cancel: &ctl.cancel,
-        tick: Tick::new(&app, "extract", total),
-        files: 0,
-        bytes: 0,
-        skipped: 0,
-        fixed: 0,
+
+    let (files, bytes, skipped, fixed, threads) = match kind {
+        ArchiveKind::Zip => {
+            let scan = scan_archive(&p, kind, mode, usize::MAX)?;
+            let wrap = if want_flatten { wrapper_of(&scan.entries) } else { None };
+            let jobs: Vec<Job> = scan
+                .entries
+                .iter()
+                .filter(|e| match &only_set {
+                    Some(set) => set.contains(&e.index),
+                    None => true,
+                })
+                .filter_map(|e| {
+                    let name = strip_wrapper(&e.name, wrap.as_deref())?;
+                    Some(Job { index: e.index, name, size: e.size, legacy: e.legacy, is_dir: e.is_dir })
+                })
+                .collect();
+            let tick = Tick::new(&app, "extract", jobs.iter().filter(|j| !j.is_dir).count() as u64);
+            let (f, b, s, fx, w) = run_zip_jobs(&p, &jobs, &root, skip, &ctl.cancel, &tick)?;
+            tick.finish();
+            (f, b, s, fx, w)
+        }
+        ArchiveKind::Tar | ArchiveKind::TarGz => {
+            // 前端已带包裹目录信息时跳过预扫描，避免 tar.gz 被解压两遍
+            let wrap = if want_flatten {
+                match wrapper {
+                    Some(w) => Some(w),
+                    None => scan_archive(&p, kind, mode, usize::MAX)
+                        .ok()
+                        .and_then(|s| wrapper_of(&s.entries)),
+                }
+            } else {
+                None
+            };
+            let tick = Tick::new(&app, "extract", total.unwrap_or(0));
+            let (f, b, s, fx) = run_tar_stream(
+                &p,
+                &root,
+                skip,
+                only_set.as_ref(),
+                wrap.as_deref(),
+                mode,
+                kind == ArchiveKind::TarGz,
+                &ctl.cancel,
+                &tick,
+            )?;
+            tick.finish();
+            (f, b, s, fx, 1)
+        }
+        ArchiveKind::Gz => {
+            let inner = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let tick = Tick::new(&app, "extract", 1);
+            let file = fs::File::open(&p).map_err(|e| format!("无法打开：{e}"))?;
+            let mut dec = flate2::read::GzDecoder::new(BufReader::with_capacity(IO_BUF, file));
+            let out = safe_join(&root, &inner)?;
+            let n = if skip && out.exists() {
+                tick.bump(&inner, 0);
+                0
+            } else {
+                let n = write_stream(&mut dec, &out, 0)?;
+                tick.bump(&inner, n);
+                n
+            };
+            tick.finish();
+            (1, n, 0, 0, 1)
+        }
     };
-
-    match kind {
-        ArchiveKind::Zip => extract_zip(&p, &scan, &mut ctx)?,
-        ArchiveKind::TarGz => extract_tar(&p, &scan, &mut ctx, true)?,
-        ArchiveKind::Tar => extract_tar(&p, &scan, &mut ctx, false)?,
-        ArchiveKind::Gz => extract_gz(&p, &scan, &mut ctx)?,
-    }
-
-    ctx.tick.done = total;
-    ctx.tick.emit("");
 
     Ok(ExtractReport {
         dest: root.to_string_lossy().to_string(),
-        files: ctx.files,
-        bytes: ctx.bytes,
-        skipped: ctx.skipped,
-        fixed_names: ctx.fixed,
+        files,
+        bytes,
+        skipped,
+        fixed_names: fixed,
         elapsed_ms: start.elapsed().as_millis() as u64,
+        threads,
     })
-}
-
-fn extract_zip(p: &Path, scan: &Scan, ctx: &mut Ctx) -> Result<(), String> {
-    let file = fs::File::open(p).map_err(|e| format!("无法打开：{e}"))?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("读取失败：{e}"))?;
-    for e in &scan.entries {
-        ctx.live()?;
-        if !ctx.wanted(e.index) {
-            ctx.tick.touch(&e.name);
-            continue;
-        }
-        let Some(name) = ctx.map_name(&e.name) else {
-            ctx.tick.touch(&e.name);
-            continue;
-        };
-        if e.is_dir {
-            ctx.mkdir(&name)?;
-        } else {
-            let mut zf = zip.by_index(e.index).map_err(|err| format!("读取失败：{err}"))?;
-            ctx.write_file(&name, e.size, e.legacy, &mut zf)?;
-        }
-        ctx.tick.tick(&name);
-    }
-    Ok(())
-}
-
-fn extract_tar(p: &Path, scan: &Scan, ctx: &mut Ctx, gz: bool) -> Result<(), String> {
-    let file = fs::File::open(p).map_err(|e| format!("无法打开：{e}"))?;
-    let reader: Box<dyn Read> = if gz {
-        Box::new(flate2::read::GzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
-    let mut archive = tar::Archive::new(reader);
-    archive.set_preserve_permissions(false);
-    let mut idx = 0usize;
-    for e in archive.entries().map_err(|e| format!("读取失败：{e}"))? {
-        ctx.live()?;
-        let mut e = e.map_err(|e| format!("读取失败：{e}"))?;
-        let cur = idx;
-        idx += 1;
-        let meta = match scan.entries.get(cur) {
-            Some(m) => m,
-            None => continue,
-        };
-        let (src_name, is_dir, size, legacy, index) = (meta.name.clone(), meta.is_dir, meta.size, meta.legacy, meta.index);
-        if !ctx.wanted(index) {
-            ctx.tick.touch(&src_name);
-            continue;
-        }
-        let Some(name) = ctx.map_name(&src_name) else {
-            ctx.tick.touch(&src_name);
-            continue;
-        };
-        if is_dir {
-            ctx.mkdir(&name)?;
-        } else {
-            ctx.write_file(&name, size, legacy, &mut e)?;
-        }
-        ctx.tick.tick(&name);
-    }
-    Ok(())
-}
-
-fn extract_gz(p: &Path, scan: &Scan, ctx: &mut Ctx) -> Result<(), String> {
-    let Some(meta) = scan.entries.first() else { return Ok(()) };
-    if !ctx.wanted(meta.index) {
-        return Ok(());
-    }
-    let name = meta.name.clone();
-    let file = fs::File::open(p).map_err(|e| format!("无法打开：{e}"))?;
-    let mut reader = flate2::read::GzDecoder::new(file);
-    let out_path = safe_join(ctx.root, &name)?;
-    if ctx.skip && out_path.exists() {
-        ctx.skipped += 1;
-        ctx.tick.tick(&name);
-        return Ok(());
-    }
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
-    }
-    let mut out = fs::File::create(&out_path).map_err(|e| format!("写入失败：{e}"))?;
-    let bytes = std::io::copy(&mut reader, &mut out).map_err(|e| format!("写入失败：{e}"))?;
-    ctx.files += 1;
-    ctx.bytes += bytes;
-    ctx.tick.tick(&name);
-    Ok(())
 }
 
 /* ================= 打包 ================= */
@@ -847,7 +1014,7 @@ fn write_zip(
     plan: &[Item],
     dest: &Path,
     level: i64,
-    tick: &mut Tick,
+    tick: &Tick,
     cancel: &AtomicBool,
 ) -> Result<(u64, u64, u64), String> {
     let method = if level == 0 {
@@ -958,10 +1125,9 @@ fn create_archive(
 
     let lvl = level.unwrap_or(6).clamp(0, 9);
     let start = Instant::now();
-    let mut tick = Tick::new(&app, "create", plan.len() as u64);
-    let (files, dirs, bytes_in) = write_zip(&plan, &dest_path, lvl, &mut tick, &ctl.cancel)?;
-    tick.done = plan.len() as u64;
-    tick.emit("");
+    let tick = Tick::new(&app, "create", plan.len() as u64);
+    let (files, dirs, bytes_in) = write_zip(&plan, &dest_path, lvl, &tick, &ctl.cancel)?;
+    tick.finish();
 
     Ok(CreateReport {
         dest: dest_path.to_string_lossy().to_string(),
@@ -995,7 +1161,7 @@ fn test_archive(app: AppHandle, ctl: State<ZipCtl>, path: String) -> Result<Test
     ctl.cancel.store(false, Ordering::SeqCst);
     let start = Instant::now();
     let total = scan_archive(&p, kind, EncMode::Auto, usize::MAX)?.count.max(1);
-    let mut tick = Tick::new(&app, "test", total);
+    let tick = Tick::new(&app, "test", total);
     let mut entries = 0u64;
     let mut bytes = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -1387,28 +1553,43 @@ mod tests {
         assert!(wrapper_of(&two).is_none());
     }
 
-    #[test]
-    fn zip_roundtrip_smart_extract() {
-        let dir = tmp("roundtrip");
-        let src = dir.join("outer");
-        fs::create_dir_all(src.join("inner")).unwrap();
-        fs::write(src.join("a.txt"), b"hello").unwrap();
-        fs::write(src.join("inner").join("b.txt"), b"world!").unwrap();
-
+    fn build_zip(dir: &Path, files: &[(&str, Vec<u8>)]) -> PathBuf {
+        fs::create_dir_all(dir.join("src")).unwrap();
         let mut plan = Vec::new();
-        for entry in WalkDir::new(&src) {
-            let entry = entry.unwrap();
-            let rel = entry.path().strip_prefix(&src).unwrap();
-            if rel.as_os_str().is_empty() {
-                continue;
-            }
-            let name = format!("outer/{}", rel.to_string_lossy().replace('\\', "/"));
-            plan.push(Item { path: entry.path().to_path_buf(), name, is_dir: entry.file_type().is_dir() });
+        for (name, data) in files {
+            let p = dir.join("src").join(name.replace('/', "_"));
+            fs::write(&p, data).unwrap();
+            plan.push(Item { path: p, name: name.to_string(), is_dir: false });
         }
         let zip_path = dir.join("out.zip");
         let cancel = AtomicBool::new(false);
-        let mut tick = Tick::quiet("create", plan.len() as u64);
-        write_zip(&plan, &zip_path, 6, &mut tick, &cancel).unwrap();
+        let tick = Tick::quiet("create", plan.len() as u64);
+        write_zip(&plan, &zip_path, 1, &tick, &cancel).unwrap();
+        zip_path
+    }
+
+    fn jobs_of(zip: &Path, wrapper: Option<&str>, only: Option<&HashSet<usize>>) -> Vec<Job> {
+        let scan = scan_archive(zip, ArchiveKind::Zip, EncMode::Auto, usize::MAX).unwrap();
+        scan.entries
+            .iter()
+            .filter(|e| match only {
+                Some(set) => set.contains(&e.index),
+                None => true,
+            })
+            .filter_map(|e| {
+                let name = strip_wrapper(&e.name, wrapper)?;
+                Some(Job { index: e.index, name, size: e.size, legacy: e.legacy, is_dir: e.is_dir })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn zip_roundtrip_smart_extract() {
+        let dir = tmp("roundtrip");
+        let zip_path = build_zip(
+            &dir,
+            &[("outer/a.txt", b"hello".to_vec()), ("outer/inner/b.txt", b"world!".to_vec())],
+        );
 
         let scan = scan_archive(&zip_path, ArchiveKind::Zip, EncMode::Auto, usize::MAX).unwrap();
         assert_eq!(wrapper_of(&scan.entries).as_deref(), Some("outer"));
@@ -1417,50 +1598,120 @@ mod tests {
         let out = dir.join("flat");
         fs::create_dir_all(&out).unwrap();
         let out = out.canonicalize().unwrap();
-        let mut ctx = Ctx {
-            root: &out,
-            skip: false,
-            only: None,
-            flatten: Some("outer"),
-            cancel: &cancel,
-            tick: Tick::quiet("extract", 2),
-            files: 0,
-            bytes: 0,
-            skipped: 0,
-            fixed: 0,
-        };
-        extract_zip(&zip_path, &scan, &mut ctx).unwrap();
+        let cancel = AtomicBool::new(false);
+        let jobs = jobs_of(&zip_path, Some("outer"), None);
+        assert_eq!(jobs.len(), 2);
+        let tick = Tick::quiet("extract", jobs.len() as u64);
+        let (files, _bytes, _skipped, _fixed, _threads) =
+            run_zip_jobs(&zip_path, &jobs, &out, false, &cancel, &tick).unwrap();
+        assert_eq!(files, 2);
         assert!(out.join("a.txt").exists(), "应摊平到根");
         assert!(out.join("inner/b.txt").exists());
         assert!(!out.join("outer").exists());
 
         // 按索引只解一个
+        let only: HashSet<usize> = scan.entries.iter().filter(|e| e.name.ends_with("a.txt")).map(|e| e.index).collect();
         let out2 = dir.join("pick");
         fs::create_dir_all(&out2).unwrap();
         let out2 = out2.canonicalize().unwrap();
-        let only: HashSet<usize> = scan
-            .entries
-            .iter()
-            .filter(|e| e.name.ends_with("a.txt"))
-            .map(|e| e.index)
-            .collect();
-        let mut ctx2 = Ctx {
-            root: &out2,
-            skip: false,
-            only: Some(&only),
-            flatten: None,
-            cancel: &cancel,
-            tick: Tick::quiet("extract", 1),
-            files: 0,
-            bytes: 0,
-            skipped: 0,
-            fixed: 0,
-        };
-        extract_zip(&zip_path, &scan, &mut ctx2).unwrap();
-        assert_eq!(ctx2.files, 1);
+        let jobs2 = jobs_of(&zip_path, None, Some(&only));
+        assert_eq!(jobs2.len(), 1);
+        let tick2 = Tick::quiet("extract", 1);
+        let (files2, _, _, _, _) = run_zip_jobs(&zip_path, &jobs2, &out2, false, &cancel, &tick2).unwrap();
+        assert_eq!(files2, 1);
         assert!(out2.join("outer/a.txt").exists());
         assert!(!out2.join("outer/inner/b.txt").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_extract_keeps_every_file() {
+        // 60 个文件 → 走多线程分支，逐块校验内容
+        let dir = tmp("parallel");
+        let mut expect = Vec::new();
+        for i in 0..60u32 {
+            let mut data = Vec::with_capacity(4096);
+            for k in 0..4096 {
+                data.push(((i * 31 + k as u32) % 251) as u8);
+            }
+            expect.push((format!("pkg/f{i:02}.bin"), data));
+        }
+        let refs: Vec<(&str, Vec<u8>)> = expect.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+        let zip_path = build_zip(&dir, &refs);
+
+        let out = dir.join("x");
+        fs::create_dir_all(&out).unwrap();
+        let out = out.canonicalize().unwrap();
+        let cancel = AtomicBool::new(false);
+        let jobs = jobs_of(&zip_path, Some("pkg"), None);
+        assert_eq!(jobs.len(), 60);
+        let tick = Tick::quiet("extract", jobs.len() as u64);
+        let (files, bytes, _s, _f, threads) =
+            run_zip_jobs(&zip_path, &jobs, &out, false, &cancel, &tick).unwrap();
+        assert_eq!(files, 60);
+        assert_eq!(bytes, 60 * 4096);
+        assert!(threads > 1, "应启用多线程，实际 {threads}");
+        for (name, data) in &expect {
+            let flat = out.join(name.trim_start_matches("pkg/"));
+            let got = fs::read(&flat).unwrap();
+            assert_eq!(&got, data, "{flat:?} 内容不一致");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_parallel_vs_sequential() {
+        // 24 个 512 KB 文件（共 12 MB），比较「单线程」与「多线程」解压耗时
+        let dir = tmp("bench");
+        let mut refs = Vec::new();
+        let mut owned = Vec::new();
+        for i in 0..24u32 {
+            let mut data = Vec::with_capacity(512 * 1024);
+            let mut x = i.wrapping_mul(2654435761);
+            for _ in 0..(512 * 1024 / 4) {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+            owned.push((format!("bench/f{i:02}.bin"), data));
+        }
+        for (n, d) in &owned {
+            refs.push((n.as_str(), d.clone()));
+        }
+        let zip_path = build_zip(&dir, &refs);
+        let jobs = jobs_of(&zip_path, Some("bench"), None);
+        let cancel = AtomicBool::new(false);
+
+        let seq_dir = dir.join("seq");
+        fs::create_dir_all(&seq_dir).unwrap();
+        let seq_dir = seq_dir.canonicalize().unwrap();
+        let t0 = Instant::now();
+        zip_slice(&zip_path, &jobs, &seq_dir, false, &cancel, &Tick::quiet("extract", 0), 0, 1).unwrap();
+        let seq = t0.elapsed();
+
+        let par_dir = dir.join("par");
+        fs::create_dir_all(&par_dir).unwrap();
+        let par_dir = par_dir.canonicalize().unwrap();
+        let total: usize = jobs.iter().map(|j| j.size as usize).sum();
+        let t1 = Instant::now();
+        let (files, _b, _s, _f, threads) =
+            run_zip_jobs(&zip_path, &jobs, &par_dir, false, &cancel, &Tick::quiet("extract", 0)).unwrap();
+        let par = t1.elapsed();
+        assert_eq!(files, 24);
+
+        let mbs = |d: std::time::Duration| (total as f64 / 1048576.0) / d.as_secs_f64();
+        println!(
+            "\n[bench] {:.1} MB · 单线程 {:.0} ms ({:.0} MB/s) · {} 线程 {:.0} ms ({:.0} MB/s) · 加速 {:.2}x",
+            total as f64 / 1048576.0,
+            seq.as_secs_f64() * 1000.0,
+            mbs(seq),
+            threads,
+            par.as_secs_f64() * 1000.0,
+            mbs(par),
+            seq.as_secs_f64() / par.as_secs_f64()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

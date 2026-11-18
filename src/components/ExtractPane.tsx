@@ -60,6 +60,7 @@ interface ExtractReport {
   skipped: number;
   fixedNames: number;
   elapsedMs: number;
+  threads: number;
 }
 
 interface TestReport {
@@ -75,6 +76,8 @@ interface Progress {
   done: number;
   total: number;
   name: string;
+  bytes: number;
+  elapsedMs: number;
 }
 
 type Status = "ready" | "busy" | "done" | "fail";
@@ -236,7 +239,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   const extractOne = useCallback(
     async (item: Item, only?: number[], openAfter = false) => {
       if (item.status === "busy" || !isShell()) return;
-      setProgress({ phase: "extract", done: 0, total: 0, name: "" });
+      setProgress({ phase: "extract", done: 0, total: 0, name: "", bytes: 0, elapsedMs: 0 });
       setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: "busy", error: undefined } : i)));
       try {
         const report = await invoke<ExtractReport>("extract_archive", {
@@ -246,6 +249,8 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
           only: only && only.length > 0 ? only : null,
           flatten,
           encoding: enc,
+          wrapper: item.info?.wrapper ?? null,
+          total: item.info?.entryCount ?? null,
         });
         setItems((prev) =>
           prev.map((i) => (i.id === item.id ? { ...i, status: "done", report, error: undefined } : i))
@@ -253,6 +258,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
         const bits: string[] = [];
         if (report.fixedNames > 0) bits.push(t("修复 {n} 个文件名", { n: report.fixedNames }));
         if (report.skipped > 0) bits.push(t("跳过 {n} 个已存在文件", { n: report.skipped }));
+        if (report.threads > 1) bits.push(t("{n} 线程并行", { n: report.threads }));
         notify(
           "ok",
           t("解压完成：{n} 个文件 · {size}", { n: report.files, size: fmtSize(report.bytes) }) +
@@ -507,7 +513,12 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                     )}
                     {isBusy && progress?.name && (
                       <div className="item-now mono" title={progress.name}>
-                        {progress.done}/{progress.total || "?"} · {progress.name}
+                        {progress.done}/{progress.total || "?"}
+                        {progress.bytes > 0 && progress.elapsedMs > 150 && (
+                          <> · {fmtSize(progress.bytes / (progress.elapsedMs / 1000))}/s</>
+                        )}
+                        {" · "}
+                        {progress.name}
                       </div>
                     )}
                     {i.info && (i.info.legacyNames > 0 || i.info.risks.total > 0) && (

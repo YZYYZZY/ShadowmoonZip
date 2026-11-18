@@ -149,6 +149,7 @@ const ZIP_EN: Dict = {
   "跳过 {n} 个已存在文件": "skipped {n} existing",
   "二进制或过大的文件，无法预览": "Binary or oversized file — cannot preview",
   "查看示例": "Load sample",
+  "{n} 线程并行": "{n} threads",
 };
 
 const EN: Dict = { ...COMMON_EN, ...ZIP_EN };
