@@ -2,13 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { PreferenceControls, useI18n } from "./lib/i18n";
 import { isShell } from "./lib/format";
-import { CloseIcon, MaxIcon, MinIcon } from "./components/icons";
+import { ArchiveIcon, BoxIcon, CloseIcon, MaxIcon, MinIcon } from "./components/icons";
 import ExtractPane from "./components/ExtractPane";
 import CompressPane from "./components/CompressPane";
 
 type Mode = "extract" | "compress";
-type Notify = (kind: "ok" | "bad", text: string) => void;
-type Toast = { kind: "ok" | "bad"; text: string } | null;
+export type ToastAction = { label: string; run: () => void };
+export type Notify = (kind: "ok" | "bad", text: string, action?: ToastAction) => void;
+type Toast = { kind: "ok" | "bad"; text: string; action?: ToastAction } | null;
 
 export default function App() {
   const { t, td } = useI18n();
@@ -17,11 +18,15 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const id = window.setTimeout(() => setToast(null), 2800);
+    // 带操作按钮的提示留久一点，给用户点击时间
+    const id = window.setTimeout(() => setToast(null), toast.action ? 6000 : 2800);
     return () => window.clearTimeout(id);
   }, [toast]);
 
-  const notify: Notify = useCallback((kind, text) => setToast({ kind, text }), []);
+  const notify: Notify = useCallback(
+    (kind, text, action) => setToast({ kind, text, action }),
+    []
+  );
 
   const winAction = useCallback(
     async (action: "minimize" | "maximize" | "close") => {
@@ -43,9 +48,11 @@ export default function App() {
         <div className="brand"><i />SHADOWMOON <small>ZIP</small></div>
         <nav className="tabs">
           <button className={mode === "extract" ? "on" : ""} onClick={() => setMode("extract")}>
+            <BoxIcon size={12} />
             {t("解压")}
           </button>
           <button className={mode === "compress" ? "on" : ""} onClick={() => setMode("compress")}>
+            <ArchiveIcon size={12} />
             {t("压缩")}
           </button>
         </nav>
@@ -64,8 +71,22 @@ export default function App() {
       {toast && (
         <div className="toast-wrap">
           <div className={`toast${toast.kind === "bad" ? " bad" : ""}`}>
-            <b>{toast.kind === "bad" ? t("失败") : t("提示")}</b>
-            {toast.text}
+            <b>{toast.kind === "bad" ? t("失败") : t("完成")}</b>
+            <span className="toast-text">{toast.text}</span>
+            {toast.action && (
+              <button
+                className="toast-act"
+                onClick={() => {
+                  toast.action?.run();
+                  setToast(null);
+                }}
+              >
+                {toast.action.label}
+              </button>
+            )}
+            <button className="toast-x" aria-label={t("关闭")} onClick={() => setToast(null)}>
+              <CloseIcon size={10} />
+            </button>
           </div>
         </div>
       )}

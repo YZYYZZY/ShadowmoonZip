@@ -810,3 +810,239 @@ body {
   image-rendering: auto;
   border-radius: 2px;
 }
+
+/* ============================================================
+   v0.5 体验与视觉精修
+   ============================================================ */
+
+/* ---------- 顶栏：模式切换带图标 ---------- */
+.tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  letter-spacing: 0.04em;
+}
+
+.tabs button svg { opacity: 0.7; transition: opacity var(--sm-dur-hover) var(--sm-ease); }
+.tabs button.on svg, .tabs button:hover svg { opacity: 1; }
+
+/* ---------- 空状态：网格 + 金色光晕 ---------- */
+.dropzone.hero {
+  position: relative;
+  overflow: hidden;
+  gap: 8px;
+  padding: 26px 20px;
+  border: 1px solid var(--sm-line);
+  background:
+    radial-gradient(120% 78% at 50% 0%, var(--sm-gold-a04), transparent 60%),
+    var(--sm-hover-1);
+}
+
+.dropzone.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, var(--sm-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--sm-line) 1px, transparent 1px);
+  background-size: 44px 44px;
+  opacity: 0.45;
+  -webkit-mask-image: radial-gradient(72% 62% at 50% 42%, #000 20%, transparent 78%);
+  mask-image: radial-gradient(72% 62% at 50% 42%, #000 20%, transparent 78%);
+  pointer-events: none;
+}
+
+.dropzone.hero > * { position: relative; z-index: 1; }
+
+.dropzone.hero.over {
+  border-color: var(--sm-gold);
+  background:
+    radial-gradient(120% 78% at 50% 0%, var(--sm-gold-a08), transparent 62%),
+    var(--sm-hover-1);
+}
+
+.hero .dz-icon {
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  border: 1px solid var(--sm-gold-line);
+  background: var(--sm-gold-a04);
+  color: var(--sm-gold);
+  margin-bottom: 2px;
+}
+
+.hero .dz-title { font-size: 13.5px; font-weight: 500; letter-spacing: 0.01em; }
+.hero .dz-sub { font-size: 10.5px; font-family: var(--sm-font-mono); letter-spacing: 0.02em; }
+
+.dz-actions { display: flex; gap: 8px; justify-content: center; margin-top: 6px; }
+
+/* ---------- 最近列表 ---------- */
+.recent {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--sm-line);
+  width: min(420px, 100%);
+  text-align: left;
+}
+
+.recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  font-size: 9px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--sm-fg-3);
+}
+
+.recent-list { display: flex; flex-direction: column; gap: 1px; }
+
+.recent-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--sm-r-control);
+  background: transparent;
+  color: var(--sm-fg-2);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--sm-dur-hover) var(--sm-ease), color var(--sm-dur-hover) var(--sm-ease);
+}
+
+.recent-item:hover { background: var(--sm-gold-a04); color: var(--sm-fg); }
+.recent-item svg { flex: none; color: var(--sm-fg-3); }
+
+/* ---------- 进度块 ---------- */
+.prog { display: grid; gap: 4px; margin-top: 6px; }
+
+.bar { height: 3px; border-radius: 2px; }
+
+.bar i {
+  background: linear-gradient(90deg, var(--sm-gold-deep), var(--sm-gold));
+  border-radius: 2px;
+}
+
+.prog-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 9px;
+  color: var(--sm-fg-3);
+}
+
+.prog-meta b { min-width: 30px; color: var(--sm-gold); font-weight: 500; }
+.prog-meta .ellipsis { flex: 1; }
+
+/* ---------- 条目行细节 ---------- */
+.item { position: relative; }
+
+.item.on::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  background: var(--sm-gold);
+}
+
+.item:hover { border-color: var(--sm-line-hover-strong); }
+
+.pe { padding: 5px 6px; }
+
+/* ---------- 诊断区标签 ---------- */
+.diag-label {
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--sm-fg-3);
+}
+
+.diag + .diag, .diag + .alert, .alert + .preview-tools { margin-top: 8px; }
+
+/* ---------- 提示条：带操作按钮 ---------- */
+.toast {
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 14px;
+}
+
+.toast-text { color: var(--sm-fg-2); }
+
+.toast-act {
+  height: 22px;
+  padding: 0 10px;
+  border: 1px solid var(--sm-gold-line);
+  border-radius: var(--sm-r-control);
+  background: transparent;
+  color: var(--sm-gold);
+  font: inherit;
+  font-size: 10px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--sm-dur-hover) var(--sm-ease), color var(--sm-dur-hover) var(--sm-ease);
+}
+
+.toast-act:hover { background: var(--sm-gold); border-color: var(--sm-gold); color: var(--sm-on-gold); }
+
+.toast-x {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--sm-r-control);
+  background: transparent;
+  color: var(--sm-fg-3);
+  cursor: pointer;
+}
+
+.toast-x:hover { color: var(--sm-fg); background: var(--sm-hover-3); }
+
+/* ---------- 队列改为弹性布局，空状态撑满 ---------- */
+.queue {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.queue > .dropzone.hero { flex: 1; min-height: 0; }
+
+.items { flex: 1; min-height: 0; overflow-y: auto; }
+.items:empty { flex: 0; }
+
+/* ---------- 快捷键提示 ---------- */
+.kbd-hint {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 12px;
+  font-size: 9px;
+  color: var(--sm-fg-3);
+  opacity: 0.85;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.kbd-hint span { opacity: 0.5; }
+
+.kbd-hint kbd {
+  font-family: var(--sm-font-mono);
+  font-size: 8.5px;
+  line-height: 1;
+  padding: 3px 4px;
+  border: 1px solid var(--sm-line-strong);
+  border-radius: 2px;
+  color: var(--sm-fg-2);
+  background: var(--sm-hover-2);
+}

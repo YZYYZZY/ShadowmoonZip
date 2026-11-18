@@ -150,6 +150,11 @@ const ZIP_EN: Dict = {
   "二进制或过大的文件，无法预览": "Binary or oversized file — cannot preview",
   "查看示例": "Load sample",
   "{n} 线程并行": "{n} threads",
+  "把压缩包拖进窗口": "Drop archives here",
+  "最近": "Recent",
+  "打开文件": "Open file",
+  "移除所选": "Remove",
+  "清除": "Clear",
 };
 
 const EN: Dict = { ...COMMON_EN, ...ZIP_EN };

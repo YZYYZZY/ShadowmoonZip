@@ -6,8 +6,10 @@ import { useI18n } from "../lib/i18n";
 import { useDragDrop } from "../lib/useDragDrop";
 import { baseName, dirName, fmtSize, isShell, joinPath, progressPct, ratioPct, stripExt } from "../lib/format";
 import { ArchiveIcon, DirIcon, FileIcon, FolderOpenIcon, PlusIcon, StopIcon, TrashIcon } from "./icons";
+import { loadUi, saveUi } from "../lib/prefs";
 
-type Notify = (kind: "ok" | "bad", text: string) => void;
+type ToastAction = { label: string; run: () => void };
+type Notify = (kind: "ok" | "bad", text: string, action?: ToastAction) => void;
 
 interface Source {
   id: number;
@@ -55,7 +57,7 @@ export default function CompressPane({ notify }: { notify: Notify }) {
   const [sources, setSources] = useState<Source[]>([]);
   const [destZip, setDestZip] = useState<string | null>(null);
   const [touched, setTouched] = useState(false);
-  const [level, setLevel] = useState(6);
+  const [level, setLevel] = useState(() => loadUi().level);
   const [creating, setCreating] = useState(false);
   const [progress, setProgress] = useState<Progress | null>(null);
   const [result, setResult] = useState<CreateReport | null>(null);
@@ -77,6 +79,10 @@ export default function CompressPane({ notify }: { notify: Notify }) {
     if (touched) return;
     setDestZip(sources.length > 0 ? suggestZip(sources[0]) : null);
   }, [sources, touched]);
+
+  useEffect(() => {
+    saveUi({ level });
+  }, [level]);
 
   const addPaths = useCallback((paths: string[]) => {
     const fresh = paths.map((path) => ({
@@ -176,7 +182,13 @@ export default function CompressPane({ notify }: { notify: Notify }) {
       setResult(report);
       notify(
         "ok",
-        t("压缩完成：{n} 个文件 · {size}", { n: report.files, size: fmtSize(report.bytesOut) })
+        t("压缩完成：{n} 个文件 · {size}", { n: report.files, size: fmtSize(report.bytesOut) }),
+        {
+          label: t("在资源管理器中显示"),
+          run: () => {
+            void invoke("reveal_path", { path: report.dest }).catch(() => undefined);
+          },
+        }
       );
     } catch (e) {
       notify("bad", t("压缩失败：{msg}", { msg: td(String(e)) }));

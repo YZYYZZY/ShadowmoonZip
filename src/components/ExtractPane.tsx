@@ -17,8 +17,10 @@ import {
   TrashIcon,
 } from "./icons";
 import PeekModal, { type PeekData } from "./PeekModal";
+import { clearRecent, loadRecent, loadUi, pushRecent, saveUi, type RecentItem } from "../lib/prefs";
 
-type Notify = (kind: "ok" | "bad", text: string) => void;
+type ToastAction = { label: string; run: () => void };
+type Notify = (kind: "ok" | "bad", text: string, action?: ToastAction) => void;
 type Conflict = "auto" | "overwrite" | "skip";
 type Enc = "auto" | "utf8" | "gbk";
 
@@ -141,9 +143,11 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
 
   const [items, setItems] = useState<Item[]>([]);
   const [fixedDest, setFixedDest] = useState<string | null>(null);
-  const [conflict, setConflict] = useState<Conflict>("auto");
-  const [enc, setEnc] = useState<Enc>("auto");
-  const [flatten, setFlatten] = useState(true);
+  const ui = useRef(loadUi()).current;
+  const [conflict, setConflict] = useState<Conflict>(ui.conflict);
+  const [enc, setEnc] = useState<Enc>(ui.enc);
+  const [flatten, setFlatten] = useState(ui.flatten);
+  const [recent, setRecent] = useState<RecentItem[]>(() => loadRecent());
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [mark, setMark] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState("");
@@ -154,6 +158,11 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   const selected = useMemo(() => items.find((i) => i.id === selectedId) ?? null, [items, selectedId]);
   const selRef = useRef<Item | null>(null);
   selRef.current = selected;
+
+  /* ---- 偏好持久化 ---- */
+  useEffect(() => {
+    saveUi({ enc, conflict, flatten });
+  }, [enc, conflict, flatten]);
 
   /* ---- 进度事件 ---- */
   useEffect(() => {
@@ -173,6 +182,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   const loadInfo = useCallback((item: Item, mode: Enc) => {
     invoke<ArchiveInfo>("archive_info", { path: item.path, encoding: mode })
       .then((info) => {
+        setRecent(pushRecent(item.path, item.name));
         setItems((prev) =>
           prev.map((i) =>
             i.id === item.id
@@ -262,7 +272,13 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
         notify(
           "ok",
           t("解压完成：{n} 个文件 · {size}", { n: report.files, size: fmtSize(report.bytes) }) +
-            (bits.length > 0 ? ` · ${bits.join(" · ")}` : "")
+            (bits.length > 0 ? ` · ${bits.join(" · ")}` : ""),
+          {
+            label: t("打开目录"),
+            run: () => {
+              void invoke("open_path", { path: report.dest }).catch(() => undefined);
+            },
+          }
         );
         if (only && only.length > 0) setMark(new Set());
         if (openAfter) {
@@ -428,6 +444,45 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
       </span>
     ));
 
+  /* ---- 键盘快捷键 ---- */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      const typing = !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA");
+      if (e.key === "Escape") {
+        if (peek) setPeek(null);
+        else if (mark.size > 0) setMark(new Set());
+        else setSelectedId(null);
+        return;
+      }
+      if (typing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        void browse();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === "a" && selected) {
+        e.preventDefault();
+        markAllVisible(true);
+        return;
+      }
+      if ((e.key === "Delete" || e.key === "Backspace") && selected && selected.status !== "busy") {
+        e.preventDefault();
+        removeItem(selected.id);
+        return;
+      }
+      if (mod && e.key === "Enter") {
+        e.preventDefault();
+        const cur = selRef.current;
+        if (!cur) return;
+        void extractOne(cur, mark.size > 0 ? [...mark] : undefined);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [browse, extractOne, mark, markAllVisible, peek, removeItem, selected]);
+
   return (
     <>
       <div className={`main${selected ? " with-preview" : ""}`}>
@@ -442,27 +497,61 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                 if (e.key === "Enter" || e.key === " ") void browse();
               }}
             >
-              <div className="dz-icon"><BoxIcon size={28} /></div>
-              <div className="dz-title">{t("把压缩包拖进窗口，或点击选择文件")}</div>
-              <div className="dz-sub">{t("支持 zip / tar.gz / tgz / tar / gz · 自动修复中文乱码")}</div>
-              {!isShell() && (
-                <>
-                  <div className="dz-hint">{t("预览模式：拖放解析需要桌面外壳")}</div>
-                  <div className="dz-actions">
-                    <button
-                      className="btn sm"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const info = demoInfo();
-                        const id = nextId++;
-                        setItems([{ id, path: "C:/Users/ASUS/Downloads/网站模板.zip", name: "网站模板.zip", status: "ready", info }]);
-                        setSelectedId(id);
-                      }}
-                    >
-                      {t("查看示例")}
+              <div className="dz-icon"><BoxIcon size={26} /></div>
+              <div className="dz-title">{t("把压缩包拖进窗口")}</div>
+              <div className="dz-sub">{t("zip / tar.gz / tgz / tar / gz · 自动修复中文乱码")}</div>
+              <div className="dz-actions">
+                <button className="btn primary sm" onClick={(e) => { e.stopPropagation(); void browse(); }}>
+                  {t("选择压缩包")}
+                </button>
+                {!isShell() && (
+                  <button
+                    className="btn sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const info = demoInfo();
+                      const id = nextId++;
+                      setItems([{ id, path: "C:/Users/ASUS/Downloads/网站模板.zip", name: "网站模板.zip", status: "ready", info }]);
+                      setSelectedId(id);
+                    }}
+                  >
+                    {t("查看示例")}
+                  </button>
+                )}
+              </div>
+              {!isShell() && <div className="dz-hint">{t("预览模式：拖放解析需要桌面外壳")}</div>}
+              <div className="kbd-hint mono">
+                <kbd>Ctrl</kbd>+<kbd>O</kbd> {t("打开文件")}
+                <span>·</span>
+                <kbd>Ctrl</kbd>+<kbd>A</kbd> {t("全选")}
+                <span>·</span>
+                <kbd>Del</kbd> {t("移除所选")}
+              </div>
+              {recent.length > 0 && (
+                <div className="recent">
+                  <div className="recent-head">
+                    <span>{t("最近")}</span>
+                    <button className="link" onClick={(e) => { e.stopPropagation(); setRecent(clearRecent()); }}>
+                      {t("清除")}
                     </button>
                   </div>
-                </>
+                  <div className="recent-list">
+                    {recent.map((r) => (
+                      <button
+                        key={r.path}
+                        className="recent-item"
+                        title={r.path}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addPaths([r.path]);
+                        }}
+                      >
+                        <ArchiveIcon size={11} />
+                        <span className="ellipsis">{r.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
               )}
             </div>
           ) : (
@@ -507,18 +596,17 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                       <div className="item-dest mono" title={i.report.dest}>{i.report.dest}</div>
                     )}
                     {isBusy && (
-                      <div className={`bar${progress?.total ? "" : " indet"}`}>
-                        <i style={progress?.total ? { width: `${pct}%` } : undefined} />
-                      </div>
-                    )}
-                    {isBusy && progress?.name && (
-                      <div className="item-now mono" title={progress.name}>
-                        {progress.done}/{progress.total || "?"}
-                        {progress.bytes > 0 && progress.elapsedMs > 150 && (
-                          <> · {fmtSize(progress.bytes / (progress.elapsedMs / 1000))}/s</>
-                        )}
-                        {" · "}
-                        {progress.name}
+                      <div className="prog">
+                        <div className={`bar${progress?.total ? "" : " indet"}`}>
+                          <i style={progress?.total ? { width: `${pct}%` } : undefined} />
+                        </div>
+                        <div className="prog-meta mono">
+                          <b>{progress?.total ? `${pct}%` : "—"}</b>
+                          {progress && progress.bytes > 0 && progress.elapsedMs > 150 && (
+                            <span>{fmtSize(progress.bytes / (progress.elapsedMs / 1000))}/s</span>
+                          )}
+                          <span className="ellipsis" title={progress?.name}>{progress?.name}</span>
+                        </div>
                       </div>
                     )}
                     {i.info && (i.info.legacyNames > 0 || i.info.risks.total > 0) && (
