@@ -7,8 +7,9 @@ export interface PeekData {
   size: number;
   shown: number;
   truncated: boolean;
-  binary: boolean;
+  kind: "text" | "image" | "binary" | string;
   text: string;
+  dataUrl: string;
 }
 
 export default function PeekModal({ data, onClose }: { data: PeekData; onClose: () => void }) {
@@ -23,14 +24,14 @@ export default function PeekModal({ data, onClose }: { data: PeekData; onClose: 
             <CloseIcon />
           </button>
         </header>
-        <div className="peek-body">
-          {data.binary ? (
-            <div className="empty">{t("二进制文件，无法以文本预览")}</div>
-          ) : (
-            <pre className="peek-text">{data.text || t("（空文件）")}</pre>
+        <div className={`peek-body${data.kind === "image" ? " pic" : ""}`}>
+          {data.kind === "image" && data.dataUrl && (
+            <img className="peek-img" src={data.dataUrl} alt={data.name} />
           )}
+          {data.kind === "text" && <pre className="peek-text">{data.text || t("（空文件）")}</pre>}
+          {data.kind === "binary" && <div className="empty">{t("二进制或过大的文件，无法预览")}</div>}
         </div>
-        {data.truncated && !data.binary && (
+        {data.truncated && data.kind === "text" && (
           <footer className="peek-foot mono">
             {t("已截断：仅显示前 {size}", { size: fmtSize(data.shown) })}
           </footer>

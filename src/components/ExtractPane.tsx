@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
@@ -20,11 +20,25 @@ import PeekModal, { type PeekData } from "./PeekModal";
 
 type Notify = (kind: "ok" | "bad", text: string) => void;
 type Conflict = "auto" | "overwrite" | "skip";
+type Enc = "auto" | "utf8" | "gbk";
 
 interface ArchiveEntry {
+  index: number;
   name: string;
+  raw: string;
   size: number;
   isDir: boolean;
+  legacy: boolean;
+  risk: string[];
+}
+
+interface Risks {
+  exe: number;
+  script: number;
+  spoof: number;
+  traversal: number;
+  total: number;
+  bomb: boolean;
 }
 
 interface ArchiveInfo {
@@ -34,6 +48,9 @@ interface ArchiveInfo {
   totalUncompressed: number;
   compressedSize: number;
   truncated: boolean;
+  wrapper: string | null;
+  legacyNames: number;
+  risks: Risks;
 }
 
 interface ExtractReport {
@@ -41,6 +58,7 @@ interface ExtractReport {
   files: number;
   bytes: number;
   skipped: number;
+  fixedNames: number;
   elapsedMs: number;
 }
 
@@ -74,18 +92,65 @@ interface Item {
 const EVT = "zip:progress";
 let nextId = 1;
 
+/** 浏览器预览用的示例数据：展示乱码修复、包裹目录、安全预检三个买点。 */
+function demoInfo(): ArchiveInfo {
+  const mk = (index: number, name: string, size: number, isDir = false, legacy = false, raw = "", risk: string[] = []): ArchiveEntry => ({
+    index,
+    name,
+    raw,
+    size,
+    isDir,
+    legacy,
+    risk,
+  });
+  return {
+    kind: "zip",
+    entryCount: 14,
+    totalUncompressed: 48_321_004,
+    compressedSize: 12_884_512,
+    truncated: false,
+    wrapper: "网站模板",
+    legacyNames: 4,
+    risks: { exe: 2, script: 1, spoof: 1, traversal: 0, total: 4, bomb: false },
+    entries: [
+      mk(0, "网站模板/", 0, true),
+      mk(1, "网站模板/index.html", 18_204),
+      mk(2, "网站模板/style.css", 42_910),
+      mk(3, "网站模板/js/app.js", 128_640),
+      mk(4, "网站模板/图片/首屏.jpg", 2_184_300, false, true, "ÍøÕ¾Ä£°å/Í¼Æ¬/Ê×ÆÁ.jpg"),
+      mk(5, "网站模板/图片/图标.png", 48_120, false, true, "ÍøÕ¾Ä£°å/Í¼Æ¬/Í¼±ê.png"),
+      mk(6, "网站模板/图片/背景.jpg", 8_412_000, false, true, "ÍøÕ¾Ä£°å/Í¼Æ¬/±³¾°.jpg"),
+      mk(7, "网站模板/关于我们.html", 9_880, false, true, "ÍøÕ¾Ä£°å/¹ØÓÚÎÒÃÇ.html"),
+      mk(8, "网站模板/fonts/MiSans.woff2", 1_284_000),
+      mk(9, "网站模板/文档/使用说明.pdf", 2_048_000),
+      mk(10, "网站模板/一键部署.exe", 6_881_000, false, false, "", ["exe"]),
+      mk(11, "网站模板/初始化.bat", 2_048, false, false, "", ["script"]),
+      mk(12, "网站模板/预览图.jpg.exe", 4_204_000, false, false, "", ["exe", "spoof"]),
+      mk(13, "网站模板/README.txt", 1_204),
+    ],
+  };
+}
+
+
+
 export default function ExtractPane({ notify }: { notify: Notify }) {
   const { t, td } = useI18n();
 
   const [items, setItems] = useState<Item[]>([]);
   const [fixedDest, setFixedDest] = useState<string | null>(null);
   const [conflict, setConflict] = useState<Conflict>("auto");
+  const [enc, setEnc] = useState<Enc>("auto");
+  const [flatten, setFlatten] = useState(true);
   const [selectedId, setSelectedId] = useState<number | null>(null);
-  const [mark, setMark] = useState<Set<string>>(new Set());
+  const [mark, setMark] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState("");
   const [progress, setProgress] = useState<Progress | null>(null);
   const [testing, setTesting] = useState(false);
   const [peek, setPeek] = useState<PeekData | null>(null);
+
+  const selected = useMemo(() => items.find((i) => i.id === selectedId) ?? null, [items, selectedId]);
+  const selRef = useRef<Item | null>(null);
+  selRef.current = selected;
 
   /* ---- 进度事件 ---- */
   useEffect(() => {
@@ -101,33 +166,53 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
     return () => off?.();
   }, []);
 
-  /* ---- 加入压缩包 ---- */
-  const addPaths = useCallback((paths: string[]) => {
-    const fresh = paths.map((path) => ({
-      id: nextId++,
-      path,
-      name: baseName(path),
-      status: "ready" as Status,
-    }));
-    if (fresh.length === 0) return;
-    setItems((prev) => {
-      const seen = new Set(prev.map((i) => i.path));
-      return [...prev, ...fresh.filter((f) => !seen.has(f.path))];
-    });
-    for (const f of fresh) {
-      invoke<ArchiveInfo>("archive_info", { path: f.path })
-        .then((info) => {
-          setItems((prev) => prev.map((i) => (i.id === f.id ? { ...i, info } : i)));
-        })
-        .catch((e) => {
-          setItems((prev) =>
-            prev.map((i) => (i.id === f.id ? { ...i, status: "fail", error: String(e) } : i))
-          );
-        });
-    }
+  /* ---- 载入/刷新压缩包信息 ---- */
+  const loadInfo = useCallback((item: Item, mode: Enc) => {
+    invoke<ArchiveInfo>("archive_info", { path: item.path, encoding: mode })
+      .then((info) => {
+        setItems((prev) =>
+          prev.map((i) =>
+            i.id === item.id
+              ? { ...i, info, status: i.status === "fail" ? "ready" : i.status, error: undefined }
+              : i
+          )
+        );
+      })
+      .catch((e) => {
+        setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: "fail", error: String(e) } : i)));
+      });
   }, []);
 
+  const encRef = useRef<Enc>(enc);
+  encRef.current = enc;
+
+  const addPaths = useCallback(
+    (paths: string[]) => {
+      const fresh = paths.map((path) => ({
+        id: nextId++,
+        path,
+        name: baseName(path),
+        status: "ready" as Status,
+      }));
+      if (fresh.length === 0) return;
+      setItems((prev) => {
+        const seen = new Set(prev.map((i) => i.path));
+        return [...prev, ...fresh.filter((f) => !seen.has(f.path))];
+      });
+      for (const f of fresh) loadInfo(f, encRef.current);
+    },
+    [loadInfo]
+  );
+
   const dragOver = useDragDrop(addPaths);
+
+  /* ---- 切换编码后重读选中的包 ---- */
+  useEffect(() => {
+    const cur = selRef.current;
+    if (!cur) return;
+    setMark(new Set());
+    loadInfo(cur, enc);
+  }, [enc, loadInfo]);
 
   const browse = useCallback(async () => {
     if (!isShell()) {
@@ -149,28 +234,38 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
 
   /* ---- 解压 ---- */
   const extractOne = useCallback(
-    async (item: Item, only?: string[]) => {
+    async (item: Item, only?: number[], openAfter = false) => {
       if (item.status === "busy" || !isShell()) return;
       setProgress({ phase: "extract", done: 0, total: 0, name: "" });
-      setItems((prev) =>
-        prev.map((i) => (i.id === item.id ? { ...i, status: "busy", error: undefined } : i))
-      );
+      setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: "busy", error: undefined } : i)));
       try {
         const report = await invoke<ExtractReport>("extract_archive", {
           path: item.path,
           dest: fixedDest,
           conflict,
           only: only && only.length > 0 ? only : null,
+          flatten,
+          encoding: enc,
         });
         setItems((prev) =>
           prev.map((i) => (i.id === item.id ? { ...i, status: "done", report, error: undefined } : i))
         );
-        const skipped = report.skipped > 0 ? t("（跳过 {n} 个已存在文件）", { n: report.skipped }) : "";
+        const bits: string[] = [];
+        if (report.fixedNames > 0) bits.push(t("修复 {n} 个文件名", { n: report.fixedNames }));
+        if (report.skipped > 0) bits.push(t("跳过 {n} 个已存在文件", { n: report.skipped }));
         notify(
           "ok",
-          t("解压完成：{n} 个文件 · {size}", { n: report.files, size: fmtSize(report.bytes) }) + skipped
+          t("解压完成：{n} 个文件 · {size}", { n: report.files, size: fmtSize(report.bytes) }) +
+            (bits.length > 0 ? ` · ${bits.join(" · ")}` : "")
         );
         if (only && only.length > 0) setMark(new Set());
+        if (openAfter) {
+          try {
+            await invoke("open_path", { path: report.dest });
+          } catch {
+            /* 忽略 */
+          }
+        }
       } catch (e) {
         const msg = td(String(e));
         setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, status: "fail", error: msg } : i)));
@@ -179,7 +274,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
         setProgress(null);
       }
     },
-    [conflict, fixedDest, notify, t, td]
+    [conflict, enc, fixedDest, flatten, notify, t, td]
   );
 
   const extractAll = useCallback(async () => {
@@ -231,7 +326,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   );
 
   const runTest = useCallback(async () => {
-    const item = items.find((i) => i.id === selectedId);
+    const item = selRef.current;
     if (!item || !isShell()) return;
     setTesting(true);
     try {
@@ -246,22 +341,20 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
     } finally {
       setTesting(false);
     }
-  }, [items, notify, selectedId, t, td]);
+  }, [notify, t, td]);
 
   const peekEntry = useCallback(
-    async (item: Item, entry: string) => {
+    async (item: Item, index: number) => {
       if (!isShell()) return;
       try {
-        const data = await invoke<PeekData>("peek_entry", { path: item.path, entry, maxBytes: 65536 });
+        const data = await invoke<PeekData>("peek_entry", { path: item.path, index, encoding: enc });
         setPeek(data);
       } catch (e) {
         notify("bad", t("预览失败：{msg}", { msg: td(String(e)) }));
       }
     },
-    [notify, t, td]
+    [enc, notify, t, td]
   );
-
-  const selected = useMemo(() => items.find((i) => i.id === selectedId) ?? null, [items, selectedId]);
 
   useEffect(() => {
     setMark(new Set());
@@ -275,11 +368,11 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
     return selected.info.entries.filter((e) => e.name.toLowerCase().includes(q));
   }, [selected, query]);
 
-  const toggleMark = useCallback((name: string) => {
+  const toggleMark = useCallback((index: number) => {
     setMark((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
       return next;
     });
   }, []);
@@ -290,13 +383,19 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
         const next = new Set(prev);
         for (const e of visibleEntries) {
           if (e.isDir) continue;
-          if (on) next.add(e.name);
-          else next.delete(e.name);
+          if (on) next.add(e.index);
+          else next.delete(e.index);
         }
         return next;
       });
     },
     [visibleEntries]
+  );
+
+  /** 无风险的条目索引。 */
+  const safeIndices = useMemo(
+    () => (selected?.info ? selected.info.entries.filter((e) => !e.isDir && e.risk.length === 0).map((e) => e.index) : []),
+    [selected]
   );
 
   const stats = useMemo(() => {
@@ -306,6 +405,8 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
 
   const busy = items.some((i) => i.status === "busy");
   const pct = progress ? progressPct(progress.done, progress.total) : 0;
+  const risks = selected?.info?.risks;
+  const wrapper = selected?.info?.wrapper ?? null;
 
   const statusLabel = (i: Item) => {
     if (i.status === "busy") return t("解压中…");
@@ -313,6 +414,13 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
     if (i.status === "fail") return t("解压失败");
     return t("待解压");
   };
+
+  const riskChips = (e: ArchiveEntry) =>
+    e.risk.map((r) => (
+      <span key={r} className={`rb ${r}`}>
+        {r === "exe" ? t("可执行") : r === "script" ? t("脚本") : r === "spoof" ? t("伪装") : t("越界")}
+      </span>
+    ));
 
   return (
     <>
@@ -330,8 +438,26 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
             >
               <div className="dz-icon"><BoxIcon size={28} /></div>
               <div className="dz-title">{t("把压缩包拖进窗口，或点击选择文件")}</div>
-              <div className="dz-sub">{t("支持 zip / tar.gz / tgz / tar / gz")}</div>
-              {!isShell() && <div className="dz-hint">{t("预览模式：拖放解析需要桌面外壳")}</div>}
+              <div className="dz-sub">{t("支持 zip / tar.gz / tgz / tar / gz · 自动修复中文乱码")}</div>
+              {!isShell() && (
+                <>
+                  <div className="dz-hint">{t("预览模式：拖放解析需要桌面外壳")}</div>
+                  <div className="dz-actions">
+                    <button
+                      className="btn sm"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const info = demoInfo();
+                        const id = nextId++;
+                        setItems([{ id, path: "C:/Users/ASUS/Downloads/网站模板.zip", name: "网站模板.zip", status: "ready", info }]);
+                        setSelectedId(id);
+                      }}
+                    >
+                      {t("查看示例")}
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
           ) : (
             <button className={`dropzone strip${dragOver ? " over" : ""}`} onClick={() => void browse()}>
@@ -342,7 +468,6 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
           <div className="items">
             {items.map((i) => {
               const isBusy = i.status === "busy";
-              const itemPct = isBusy ? pct : 0;
               return (
                 <div
                   key={i.id}
@@ -377,12 +502,22 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                     )}
                     {isBusy && (
                       <div className={`bar${progress?.total ? "" : " indet"}`}>
-                        <i style={progress?.total ? { width: `${itemPct}%` } : undefined} />
+                        <i style={progress?.total ? { width: `${pct}%` } : undefined} />
                       </div>
                     )}
                     {isBusy && progress?.name && (
                       <div className="item-now mono" title={progress.name}>
                         {progress.done}/{progress.total || "?"} · {progress.name}
+                      </div>
+                    )}
+                    {i.info && (i.info.legacyNames > 0 || i.info.risks.total > 0) && (
+                      <div className="item-flags">
+                        {i.info.legacyNames > 0 && (
+                          <span className="flag gold">{t("已修复 {n} 个乱码名", { n: i.info.legacyNames })}</span>
+                        )}
+                        {i.info.risks.total > 0 && (
+                          <span className="flag bad">{t("{n} 个风险项", { n: i.info.risks.total })}</span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -445,7 +580,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
           </div>
         </div>
 
-        {/* ============ 内容预览 ============ */}
+        {/* ============ 预览 / 诊断面板 ============ */}
         {selected && (
           <aside className="preview">
             <div className="preview-head">
@@ -460,6 +595,58 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
               </button>
             </div>
             <div className="preview-name" title={selected.path}>{selected.name}</div>
+
+            {/* 编码修复 —— 买点 1 */}
+            <div className="diag">
+              <div className="diag-row">
+                <span className="diag-label">{t("文件名编码")}</span>
+                <div className="seg xs">
+                  {(["auto", "utf8", "gbk"] as Enc[]).map((m) => (
+                    <button key={m} className={enc === m ? "on" : ""} onClick={() => setEnc(m)}>
+                      {m === "auto" ? t("自动") : m === "utf8" ? "UTF-8" : "GBK"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {selected.info && selected.info.legacyNames > 0 && (
+                <div className="hint gold">
+                  {t("已修复 {n} 个乱码文件名", { n: selected.info.legacyNames })}
+                  {enc === "gbk" ? ` · ${t("强制按 GBK 解码")}` : ""}
+                </div>
+              )}
+            </div>
+
+            {/* 智能解压 —— 买点 2 */}
+            {wrapper && (
+              <div className="diag">
+                <label className="check">
+                  <input type="checkbox" checked={flatten} onChange={(e) => setFlatten(e.target.checked)} />
+                  <span>{t("智能解压：去掉外层目录 {name}/", { name: wrapper })}</span>
+                </label>
+              </div>
+            )}
+
+            {/* 安全预检 —— 买点 3 */}
+            {risks && (risks.total > 0 || risks.bomb) && (
+              <div className={`alert${risks.exe + risks.script + risks.spoof > 0 ? " bad" : ""}`}>
+                <div className="alert-title">
+                  {t("安全预检")} · {risks.bomb ? t("疑似压缩炸弹") : t("检测到 {n} 个风险项", { n: risks.total })}
+                </div>
+                <div className="alert-chips">
+                  {risks.exe > 0 && <span className="rb exe">{t("可执行")} {risks.exe}</span>}
+                  {risks.script > 0 && <span className="rb script">{t("脚本")} {risks.script}</span>}
+                  {risks.spoof > 0 && <span className="rb spoof">{t("伪装")} {risks.spoof}</span>}
+                  {risks.traversal > 0 && <span className="rb traversal">{t("越界")} {risks.traversal}</span>}
+                </div>
+                <button
+                  className="btn sm wide"
+                  disabled={busy || safeIndices.length === 0}
+                  onClick={() => void extractOne(selected, safeIndices)}
+                >
+                  {t("仅解压安全项（{n}）", { n: safeIndices.length })}
+                </button>
+              </div>
+            )}
 
             <div className="preview-tools">
               <input
@@ -491,25 +678,25 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                 <div className="empty">{t("没有匹配的条目")}</div>
               )}
               {visibleEntries.map((e) => {
-                const checked = mark.has(e.name);
+                const checked = mark.has(e.index);
                 return (
                   <div
-                    key={e.name}
-                    className={`pe${checked ? " on" : ""}`}
+                    key={e.index}
+                    className={`pe${checked ? " on" : ""}${e.risk.length > 0 ? " risky" : ""}`}
                     onClick={() => {
-                      if (!e.isDir) toggleMark(e.name);
+                      if (!e.isDir) toggleMark(e.index);
                     }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(ev) => {
-                      if ((ev.key === "Enter" || ev.key === " ") && !e.isDir) toggleMark(e.name);
+                      if ((ev.key === "Enter" || ev.key === " ") && !e.isDir) toggleMark(e.index);
                     }}
                   >
-                    <span className={`box${checked ? " on" : ""}${e.isDir ? " off" : ""}`}>
-                      {checked ? "✓" : ""}
-                    </span>
+                    <span className={`box${checked ? " on" : ""}${e.isDir ? " off" : ""}`}>{checked ? "✓" : ""}</span>
                     <span className="pe-ico">{e.isDir ? <DirIcon /> : <FileIcon />}</span>
-                    <span className="pe-name" title={e.name}>{e.name}</span>
+                    <span className="pe-name" title={e.raw ? `${e.name}\n${e.raw}` : e.name}>{e.name}</span>
+                    {e.legacy && <span className="rb gbk">GBK</span>}
+                    {riskChips(e)}
                     {!e.isDir && (
                       <button
                         className="pe-eye"
@@ -517,7 +704,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                         aria-label={t("查看内容")}
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          void peekEntry(selected, e.name);
+                          void peekEntry(selected, e.index);
                         }}
                       >
                         <EyeIcon />
@@ -528,6 +715,16 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
                 );
               })}
               {selected.info?.truncated && <div className="truncated mono">{t("仅列出前 500 项")}</div>}
+            </div>
+
+            <div className="preview-foot">
+              <button
+                className="btn sm wide"
+                disabled={busy || selected.status === "done"}
+                onClick={() => void extractOne(selected, undefined, true)}
+              >
+                <FolderOpenIcon /> {t("解压并打开")}
+              </button>
             </div>
           </aside>
         )}

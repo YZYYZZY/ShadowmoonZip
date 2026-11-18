@@ -125,6 +125,30 @@ const ZIP_EN: Dict = {
   "体积比": "Ratio",
   "耗时": "Time",
   "在资源管理器中显示": "Show in Explorer",
+
+  // v0.3 买点：编码修复 / 智能解压 / 安全预检
+  "支持 zip / tar.gz / tgz / tar / gz · 自动修复中文乱码":
+    "zip / tar.gz / tgz / tar / gz · fixes garbled CJK names",
+  "文件名编码": "Name encoding",
+  "自动": "Auto",
+  "已修复 {n} 个乱码文件名": "Fixed {n} garbled filenames",
+  "已修复 {n} 个乱码名": "{n} names repaired",
+  "强制按 GBK 解码": "forced GBK",
+  "智能解压：去掉外层目录 {name}/": "Smart extract: drop wrapper {name}/",
+  "安全预检": "Safety check",
+  "检测到 {n} 个风险项": "{n} risky items",
+  "{n} 个风险项": "{n} risky",
+  "疑似压缩炸弹": "Possible zip bomb",
+  "可执行": "Executable",
+  "脚本": "Script",
+  "伪装": "Disguised",
+  "越界": "Path escape",
+  "仅解压安全项（{n}）": "Extract safe items ({n})",
+  "解压并打开": "Extract & open",
+  "修复 {n} 个文件名": "fixed {n} names",
+  "跳过 {n} 个已存在文件": "skipped {n} existing",
+  "二进制或过大的文件，无法预览": "Binary or oversized file — cannot preview",
+  "查看示例": "Load sample",
 };
 
 const EN: Dict = { ...COMMON_EN, ...ZIP_EN };

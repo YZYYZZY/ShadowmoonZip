@@ -268,8 +268,8 @@ body {
 .preview {
   border-left: 1px solid var(--sm-line);
   background: var(--sm-hover-5);
-  display: grid;
-  grid-template-rows: 34px auto auto minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-height: 0;
 }
 
@@ -717,3 +717,96 @@ body {
 
 .dz-actions { display: flex; gap: 8px; justify-content: center; margin-top: 2px; }
 .dz-actions .btn { border-color: var(--sm-line-strong); }
+
+/* ============================================================
+   v0.3 买点：编码修复 / 智能解压 / 安全预检
+   ============================================================ */
+
+/* 诊断区（编码 + 智能解压 + 安全问题） */
+.diag { padding: 7px 12px 0; display: grid; gap: 5px; }
+
+.diag-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.diag-label { font-size: 10px; color: var(--sm-fg-3); letter-spacing: 0.04em; }
+
+.seg.xs button { height: 20px; padding: 0 7px; font-size: 9.5px; }
+
+.hint { font-size: 9.5px; line-height: 1.45; color: var(--sm-fg-3); }
+.hint.gold { color: var(--sm-gold); }
+
+.check {
+  display: flex; align-items: flex-start; gap: 7px;
+  font-size: 10px; color: var(--sm-fg-2); cursor: pointer; line-height: 1.5;
+}
+
+.check input {
+  appearance: none; -webkit-appearance: none;
+  flex: none; width: 12px; height: 12px; margin-top: 1px;
+  border: 1px solid var(--sm-line-strong); border-radius: 1px;
+  background: transparent; cursor: pointer; position: relative;
+}
+
+.check input:checked { background: var(--sm-gold); border-color: var(--sm-gold); }
+.check input:checked::after {
+  content: "✓"; position: absolute; inset: -3px 0 0 1px;
+  font-size: 9px; line-height: 14px; color: var(--sm-on-gold);
+}
+
+/* 安全警示条 */
+.alert {
+  margin: 8px 12px 0;
+  padding: 8px 9px 9px;
+  display: grid; gap: 6px;
+  border: 1px solid var(--sm-line-strong);
+  border-left: 2px solid var(--sm-fg-3);
+  border-radius: var(--sm-r-control);
+  background: var(--sm-hover-1);
+}
+
+.alert.bad {
+  border-color: var(--sm-danger-line);
+  border-left-color: var(--sm-danger);
+  background: var(--sm-danger-dim);
+}
+
+.alert-title { font-size: 10.5px; font-weight: 500; color: var(--sm-fg-2); }
+.alert.bad .alert-title { color: var(--sm-danger); }
+
+.alert-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* 风险徽标 */
+.rb {
+  flex: none;
+  font-size: 8.5px; line-height: 1.4;
+  padding: 0 4px;
+  border-radius: 1px;
+  border: 1px solid var(--sm-line-strong);
+  color: var(--sm-fg-3);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.rb.exe, .rb.spoof { color: var(--sm-danger); border-color: var(--sm-danger-line); }
+.rb.script { color: var(--sm-warn, #b8823a); border-color: var(--sm-warn-line, rgba(184, 130, 58, 0.4)); }
+.rb.gbk { color: var(--sm-gold); border-color: var(--sm-gold-line); }
+.rb.traversal { color: var(--sm-danger); border-color: var(--sm-danger-line); }
+
+.item-flags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+
+.flag { font-size: 8.5px; padding: 0 4px; border-radius: 1px; border: 1px solid var(--sm-line-strong); color: var(--sm-fg-3); }
+.flag.gold { color: var(--sm-gold); border-color: var(--sm-gold-line); }
+.flag.bad { color: var(--sm-danger); border-color: var(--sm-danger-line); }
+
+.pe.risky .pe-name { color: var(--sm-danger); }
+
+.preview-foot { padding: 8px 10px 10px; border-top: 1px solid var(--sm-line); }
+
+.peek-body.pic { display: grid; place-items: center; padding: 14px; background: var(--sm-hover-1); }
+
+.peek-img {
+  max-width: 100%;
+  max-height: calc(100vh - 200px);
+  object-fit: contain;
+  image-rendering: auto;
+  border-radius: 2px;
+}
