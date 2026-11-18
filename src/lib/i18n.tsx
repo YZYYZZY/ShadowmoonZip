@@ -153,6 +153,8 @@ const ZIP_EN: Dict = {
   "把压缩包拖进窗口": "Drop archives here",
   "最近": "Recent",
   "打开文件": "Open file",
+  "手动指定": "manual",
+  "自动识别": "auto-detected",
   "打开目录（解压中也可打开）": "Open folder (available while extracting)",
   "移除所选": "Remove",
   "清除": "Clear",

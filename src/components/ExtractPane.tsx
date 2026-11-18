@@ -22,7 +22,7 @@ import { clearRecent, loadRecent, loadUi, pushRecent, saveUi, type RecentItem } 
 type ToastAction = { label: string; run: () => void };
 type Notify = (kind: "ok" | "bad", text: string, action?: ToastAction) => void;
 type Conflict = "auto" | "overwrite" | "skip";
-type Enc = "auto" | "utf8" | "gbk";
+type Enc = "auto" | "utf8" | "gbk" | "big5" | "sjis";
 
 interface ArchiveEntry {
   index: number;
@@ -703,12 +703,20 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
 
             {/* 编码修复 —— 买点 1 */}
             <div className="diag">
-              <div className="diag-row">
+              <div className="diag-row col">
                 <span className="diag-label">{t("文件名编码")}</span>
-                <div className="seg xs">
-                  {(["auto", "utf8", "gbk"] as Enc[]).map((m) => (
+                <div className="seg xs grow">
+                  {(["auto", "utf8", "gbk", "big5", "sjis"] as Enc[]).map((m) => (
                     <button key={m} className={enc === m ? "on" : ""} onClick={() => setEnc(m)}>
-                      {m === "auto" ? t("自动") : m === "utf8" ? "UTF-8" : "GBK"}
+                      {m === "auto"
+                        ? t("自动")
+                        : m === "utf8"
+                          ? "UTF-8"
+                          : m === "gbk"
+                            ? "GBK"
+                            : m === "big5"
+                              ? "Big5"
+                              : "SJIS"}
                     </button>
                   ))}
                 </div>
@@ -716,7 +724,7 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
               {selected.info && selected.info.legacyNames > 0 && (
                 <div className="hint gold">
                   {t("已修复 {n} 个乱码文件名", { n: selected.info.legacyNames })}
-                  {enc === "gbk" ? ` · ${t("强制按 GBK 解码")}` : ""}
+                  {enc === "auto" ? ` · ${t("自动识别")}` : ` · ${t("手动指定")}`}
                 </div>
               )}
             </div>

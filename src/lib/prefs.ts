@@ -1,6 +1,6 @@
 /* 界面偏好与最近记录：localStorage 持久化（桌面端同样有效） */
 
-export type EncMode = "auto" | "utf8" | "gbk";
+export type EncMode = "auto" | "utf8" | "gbk" | "big5" | "sjis";
 export type ConflictMode = "auto" | "overwrite" | "skip";
 
 export interface UiPrefs {
@@ -28,7 +28,10 @@ export function loadUi(): UiPrefs {
     if (!raw) return { ...DEFAULTS };
     const parsed = JSON.parse(raw) as Partial<UiPrefs>;
     return {
-      enc: parsed.enc === "utf8" || parsed.enc === "gbk" ? parsed.enc : "auto",
+      enc:
+        parsed.enc === "utf8" || parsed.enc === "gbk" || parsed.enc === "big5" || parsed.enc === "sjis"
+          ? parsed.enc
+          : "auto",
       conflict:
         parsed.conflict === "overwrite" || parsed.conflict === "skip" ? parsed.conflict : "auto",
       flatten: parsed.flatten !== false,

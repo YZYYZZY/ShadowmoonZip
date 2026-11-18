@@ -262,6 +262,8 @@ enum EncMode {
     Auto,
     Utf8,
     Gbk,
+    Big5,
+    ShiftJis,
 }
 
 impl EncMode {
@@ -269,6 +271,8 @@ impl EncMode {
         match s.as_deref() {
             Some("utf8") | Some("utf-8") => Self::Utf8,
             Some("gbk") => Self::Gbk,
+            Some("big5") => Self::Big5,
+            Some("sjis") | Some("shift-jis") | Some("shift_jis") | Some("shiftjis") => Self::ShiftJis,
             _ => Self::Auto,
         }
     }
@@ -288,13 +292,103 @@ fn decode_name(raw: &[u8], mode: EncMode) -> (String, bool) {
             let (cow, _, had_err) = GBK.decode(raw);
             (cow.into_owned(), !had_err)
         }
-        EncMode::Auto => {
-            if let Ok(s) = std::str::from_utf8(raw) {
-                return (s.to_string(), false);
-            }
-            let (cow, _, _) = GBK.decode(raw);
-            (cow.into_owned(), true)
+        EncMode::Big5 => {
+            let (cow, _, had_err) = encoding_rs::BIG5.decode(raw);
+            (cow.into_owned(), !had_err)
         }
+        EncMode::ShiftJis => {
+            let (cow, _, had_err) = encoding_rs::SHIFT_JIS.decode(raw);
+            (cow.into_owned(), !had_err)
+        }
+        EncMode::Auto => auto_decode(raw),
+    }
+}
+
+/// 简体常用字（GBK 解对时才会命中）。
+const SIMPLIFIED_ONLY: &str =
+    "们这个说对来时会为国学发现点电样么应该开关间进过让还种实际从后头东车见长门问儿档测试网软资夹";
+
+/// 繁体常用字（Big5 解对时才会命中）。
+const TRADITIONAL_ONLY: &str =
+    "們這個說對來時會為國學發現點電樣麼應該開關間進過讓還種實際從後頭東車見長門問兒檔測試網軟資夾";
+
+/// 按「候选编码的字符画像」打分：
+/// - Shift-JIS 输出出现全角假名 → 强正信号（+3）；只有半角假名几乎一定是乱码（后置扣分）。
+/// - GBK / Big5 输出出现任何假名 → 错解（-2）。
+/// - 只有自己那一支才会出现的简/繁常用字额外加分（+3）。
+/// - 落到扩展 A / 私用区 → 错解（-3）。
+fn score_text(s: &str, mode: EncMode) -> i32 {
+    let mut score = 0i32;
+    let (mut full_kana, mut half_kana) = (0i32, 0i32);
+    for ch in s.chars() {
+        let c = ch as u32;
+        let is_full = (0x3040..=0x30FF).contains(&c);
+        let is_half = (0xFF61..=0xFF9F).contains(&c);
+        if is_full || is_half {
+            if mode == EncMode::ShiftJis {
+                if is_full {
+                    score += 3;
+                }
+                // 半角假名先不加分，最后统一判断
+            } else {
+                score -= 2;
+            }
+            if is_full {
+                full_kana += 1;
+            } else {
+                half_kana += 1;
+            }
+            continue;
+        }
+        if (0x3400..=0x4DBF).contains(&c) || (0xE000..=0xF8FF).contains(&c) {
+            score -= 3;
+            continue;
+        }
+        if (0x4E00..=0x9FFF).contains(&c) {
+            score += 1;
+        }
+        match mode {
+            EncMode::Gbk if SIMPLIFIED_ONLY.contains(ch) => score += 3,
+            EncMode::Big5 if TRADITIONAL_ONLY.contains(ch) => score += 3,
+            _ => {}
+        }
+    }
+    // 日文文件名一定有假名；只有半角假名说明是把别的编码按 SJIS 解了
+    if mode == EncMode::ShiftJis {
+        if full_kana == 0 && half_kana > 0 {
+            score -= half_kana * 3;
+        } else {
+            score += half_kana;
+        }
+    }
+    score
+}
+
+/// 自动判定：合法 UTF-8 直接用；否则在 GBK / Big5 / Shift-JIS 里挑得分最高的。
+fn auto_decode(raw: &[u8]) -> (String, bool) {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return (s.to_string(), false);
+    }
+    let candidates: [(EncMode, &'static Encoding, i32); 3] = [
+        (EncMode::Gbk, GBK, 1), // 大陆用户占多数，同分时优先
+        (EncMode::Big5, encoding_rs::BIG5, 0),
+        (EncMode::ShiftJis, encoding_rs::SHIFT_JIS, 0),
+    ];
+    let mut best: Option<(i32, String)> = None;
+    for (mode, enc, bias) in candidates {
+        let (cow, _, had_err) = enc.decode(raw);
+        if had_err {
+            continue;
+        }
+        let text = cow.into_owned();
+        let score = score_text(&text, mode) + bias;
+        if best.as_ref().map_or(true, |(b, _)| score > *b) {
+            best = Some((score, text));
+        }
+    }
+    match best {
+        Some((_, text)) => (text, true),
+        None => (String::from_utf8_lossy(raw).into_owned(), true),
     }
 }
 
@@ -1535,6 +1629,28 @@ mod tests {
         let (ascii, legacy3) = decode_name(b"plain.txt", EncMode::Auto);
         assert_eq!(ascii, "plain.txt");
         assert!(!legacy3);
+    }
+
+    #[test]
+    fn auto_detects_big5_and_shift_jis() {
+        // Big5（港澳台繁体包）
+        let (big5, _, _) = encoding_rs::BIG5.encode("中文測試/檔案.txt");
+        let (name, legacy) = decode_name(&big5, EncMode::Auto);
+        assert!(legacy);
+        assert_eq!(name, "中文測試/檔案.txt", "auto 未识别 Big5");
+
+        // Shift-JIS（日文包）
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("日本語/ファイル.txt");
+        let (name2, _) = decode_name(&sjis, EncMode::Auto);
+        assert_eq!(name2, "日本語/ファイル.txt", "auto 未识别 Shift-JIS");
+
+        // 显式指定同样正确
+        assert_eq!(decode_name(&big5, EncMode::Big5).0, "中文測試/檔案.txt");
+        assert_eq!(decode_name(&sjis, EncMode::ShiftJis).0, "日本語/ファイル.txt");
+
+        // 大陆包不能被误判成 Big5 / Shift-JIS
+        let (gbk, _, _) = GBK.encode("中文/测试文件.txt");
+        assert_eq!(decode_name(&gbk, EncMode::Auto).0, "中文/测试文件.txt");
     }
 
     #[test]
