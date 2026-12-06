@@ -32,6 +32,8 @@ interface ArchiveEntry {
   isDir: boolean;
   legacy: boolean;
   risk: string[];
+  /** 字节层面判出的真实类型（空 = 未检测） */
+  realType?: string;
 }
 
 interface Risks {
@@ -39,6 +41,8 @@ interface Risks {
   script: number;
   spoof: number;
   traversal: number;
+  hiddenExec: number;
+  hiddenArchive: number;
   total: number;
   bomb: boolean;
 }
@@ -117,7 +121,7 @@ function demoInfo(): ArchiveInfo {
     truncated: false,
     wrapper: "网站模板",
     legacyNames: 4,
-    risks: { exe: 2, script: 1, spoof: 1, traversal: 0, total: 4, bomb: false },
+    risks: { exe: 2, script: 1, spoof: 1, traversal: 0, hiddenExec: 0, hiddenArchive: 1, total: 5, bomb: false },
     entries: [
       mk(0, "网站模板/", 0, true),
       mk(1, "网站模板/index.html", 18_204),
@@ -446,7 +450,17 @@ export default function ExtractPane({ notify }: { notify: Notify }) {
   const riskChips = (e: ArchiveEntry) =>
     e.risk.map((r) => (
       <span key={r} className={`rb ${r}`}>
-        {r === "exe" ? t("可执行") : r === "script" ? t("脚本") : r === "spoof" ? t("伪装") : t("越界")}
+        {r === "exe"
+          ? t("可执行")
+          : r === "script"
+          ? t("脚本")
+          : r === "spoof"
+          ? t("伪装")
+          : r === "hidden-exec"
+          ? t("实为可执行")
+          : r === "hidden-archive"
+          ? t("实为压缩包")
+          : t("越界")}
       </span>
     ));
 

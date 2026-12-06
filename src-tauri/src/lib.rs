@@ -406,6 +406,97 @@ const DECOY_EXT: &[&str] = &[
     "xlsx", "ppt", "pptx", "txt", "csv", "zip", "rar", "7z",
 ];
 
+
+/* ---------------- 文件头判型 ---------------- */
+
+/// 读文件头判断真实类型。
+///
+/// 为什么值得做：改扩展名是最廉价的伪装——把 exe 改成 .jpg，
+/// 资源管理器显示缩略图，用户双击就运行了。
+/// 只看扩展名（现有的 risk_of）抓不到这种，必须看字节。
+///
+/// 只认能造成实际后果的格式，不是完整的 libmagic：
+/// 认得多 ≠ 更安全，认错了反而会让用户对提示失去信任。
+fn sniff(head: &[u8]) -> Option<&'static str> {
+    if head.len() < 4 {
+        return None;
+    }
+    if head.starts_with(&[0x4D, 0x5A]) {
+        return Some("exe"); // MZ
+    }
+    if head.starts_with(&[0x50, 0x4B, 0x03, 0x04]) || head.starts_with(&[0x50, 0x4B, 0x05, 0x06]) {
+        return Some("zip");
+    }
+    if head.starts_with(b"%PDF") {
+        return Some("pdf");
+    }
+    if head.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        return Some("png");
+    }
+    if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("jpg");
+    }
+    if head.starts_with(b"GIF8") {
+        return Some("gif");
+    }
+    if head.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
+        return Some("7z");
+    }
+    if head.starts_with(b"RAR!") {
+        return Some("rar");
+    }
+    if head.starts_with(&[0x1F, 0x8B]) {
+        return Some("gz");
+    }
+    if head.starts_with(&[0x7F, 0x45, 0x4C, 0x46]) {
+        return Some("elf");
+    }
+    if head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+        return Some("ole"); // MSI / 老 Office
+    }
+    if head.starts_with(&[0x4C, 0x00, 0x00, 0x00]) {
+        return Some("lnk"); // Windows 快捷方式，本身能带命令
+    }
+    None
+}
+
+fn claim_class(ext: &str) -> &'static str {
+    match ext {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "svg" | "ico" => "image",
+        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf" => "doc",
+        "zip" | "rar" | "7z" | "gz" | "tar" | "xz" => "archive",
+        "exe" | "dll" | "msi" | "bat" | "cmd" | "ps1" | "vbs" | "js" => "exec",
+        _ => "",
+    }
+}
+
+fn real_class(real: &str) -> &'static str {
+    match real {
+        "png" | "jpg" | "gif" => "image",
+        "pdf" => "doc",
+        "zip" | "7z" | "rar" | "gz" => "archive",
+        "exe" | "ole" | "lnk" | "elf" => "exec",
+        _ => "",
+    }
+}
+
+/// 扩展名宣称的类型和字节里的真实类型是否对不上。
+/// 只报「会出事」的组合：
+///   图/文档 → 可执行  = 伪装，最高优先级
+///   图/文档 → 压缩包  = 图种，可能藏东西
+fn type_conflict(ext: &str, real: &str) -> Option<&'static str> {
+    let claim = claim_class(ext);
+    let actual = real_class(real);
+    if claim.is_empty() || actual.is_empty() || claim == actual {
+        return None;
+    }
+    match (claim, actual) {
+        ("image", "exec") | ("doc", "exec") => Some("hidden-exec"),
+        ("image", "archive") | ("doc", "archive") => Some("hidden-archive"),
+        _ => None,
+    }
+}
+
 fn ext_of(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     lower.rsplit('.').next().unwrap_or("").to_string()
@@ -456,6 +547,9 @@ struct Entry {
     size: u64,
     is_dir: bool,
     legacy: bool,
+    /// 字节层面判出的真实类型（空 = 没检测或认不出来）
+    #[serde(rename = "realType")]
+    real_type: String,
     risk: Vec<String>,
 }
 
@@ -466,6 +560,10 @@ struct Risks {
     script: u64,
     spoof: u64,
     traversal: u64,
+    /// 扩展名像图片/文档，字节里是可执行文件 —— 最危险的一类
+    hidden_exec: u64,
+    /// 扩展名像图片/文档，字节里是压缩包（图种）
+    hidden_archive: u64,
     total: u64,
     bomb: bool,
 }
@@ -507,18 +605,32 @@ fn note(scan: &mut Scan, entry: &Entry) {
             "script" => scan.risks.script += 1,
             "spoof" => scan.risks.spoof += 1,
             "traversal" => scan.risks.traversal += 1,
+            "hidden-exec" => scan.risks.hidden_exec += 1,
+            "hidden-archive" => scan.risks.hidden_archive += 1,
             _ => {}
         }
     }
-    scan.risks.total = scan.risks.exe + scan.risks.script + scan.risks.spoof + scan.risks.traversal;
+    // hidden-exec 单独算进 total：这是最危险的一类，不能被平均掉
+    scan.risks.total = scan.risks.exe
+        + scan.risks.script
+        + scan.risks.spoof
+        + scan.risks.traversal
+        + scan.risks.hidden_exec
+        + scan.risks.hidden_archive;
 }
 
-fn build_entry(index: usize, raw: &[u8], mode: EncMode, size: u64, is_dir: bool) -> Entry {
+fn build_entry(index: usize, raw: &[u8], mode: EncMode, size: u64, is_dir: bool, real: Option<&str>) -> Entry {
     let (decoded, legacy) = decode_name(raw, mode);
     let clean = decoded.trim_end_matches('/').to_string();
     let mut risk = risk_of(&clean, is_dir);
     if unsafe_name(&clean) {
         risk.push("traversal".into());
+    }
+    // 扩展名和字节对不上：这才是真正难防的那种伪装
+    if let Some(real) = real {
+        if let Some(kind) = type_conflict(&ext_of(&clean), real) {
+            risk.push(kind.into());
+        }
     }
     Entry {
         index,
@@ -528,6 +640,7 @@ fn build_entry(index: usize, raw: &[u8], mode: EncMode, size: u64, is_dir: bool)
         size,
         is_dir,
         legacy,
+        real_type: real.unwrap_or("").to_string(),
         risk,
     }
 }
@@ -537,8 +650,26 @@ fn scan_zip(p: &Path, mode: EncMode, limit: usize) -> Result<Scan, String> {
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("读取失败：{e}"))?;
     let mut scan = empty_scan();
     for i in 0..zip.len() {
-        let e = zip.by_index(i).map_err(|e| format!("读取失败：{e}"))?;
-        let entry = build_entry(i, e.name_raw(), mode, e.size(), e.is_dir());
+        let mut e = zip.by_index(i).map_err(|e| format!("读取失败：{e}"))?;
+
+        // 先取出元信息，避免和后面的读取借用冲突
+        let name_raw = e.name_raw().to_vec();
+        let size = e.size();
+        let is_dir = e.is_dir();
+
+        // 只对小文件读头 8 字节判型：大文件解压一小段也可能很慢，
+        // 而伪装的执行文件通常都很小（几十 KB 到几 MB）
+        let real = if !is_dir && size > 0 && size <= 4 * 1024 * 1024 {
+            let mut head = [0u8; 8];
+            match e.read(&mut head) {
+                Ok(n) if n >= 4 => sniff(&head[..n]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let entry = build_entry(i, &name_raw, mode, size, is_dir, real);
         let keep = scan.entries.len() < limit;
         if !keep {
             scan.truncated = true;
@@ -563,7 +694,7 @@ fn scan_tar(p: &Path, mode: EncMode, limit: usize, gz: bool) -> Result<Scan, Str
     let mut idx = 0usize;
     for e in archive.entries().map_err(|e| format!("读取失败：{e}"))? {
         let e = e.map_err(|e| format!("读取失败：{e}"))?;
-        let entry = build_entry(idx, e.path_bytes().as_ref(), mode, e.size(), e.header().entry_type().is_dir());
+        let entry = build_entry(idx, e.path_bytes().as_ref(), mode, e.size(), e.header().entry_type().is_dir(), None);
         let keep = scan.entries.len() < limit;
         if !keep {
             scan.truncated = true;
@@ -597,6 +728,7 @@ fn scan_gz(p: &Path) -> Result<Scan, String> {
         size: total,
         is_dir: false,
         legacy: false,
+        real_type: String::new(),
         risk: risk_of(&inner, false),
     };
     let mut scan = empty_scan();
@@ -1714,6 +1846,7 @@ mod tests {
             size: 1,
             is_dir,
             legacy: false,
+            real_type: String::new(),
             risk: Vec::new(),
         };
         let wrapped = vec![mk("pkg/", true), mk("pkg/a.txt", false), mk("pkg/sub/b.txt", false)];
@@ -1884,5 +2017,100 @@ mod tests {
             seq.as_secs_f64() / par.as_secs_f64()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_pe_and_zip() {
+        assert_eq!(sniff(b"MZ\x90\x00\x03"), Some("exe"));
+        assert_eq!(sniff(&[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00]), Some("zip"));
+        assert_eq!(sniff(b"%PDF-1.7"), Some("pdf"));
+        assert_eq!(sniff(&[0x89, 0x50, 0x4E, 0x47, 0x0D]), Some("png"));
+    }
+
+    #[test]
+    fn rejects_short_or_unknown() {
+        assert_eq!(sniff(b"AB"), None);
+        assert_eq!(sniff(b"hello world"), None);
+    }
+
+    /// 这条是整个功能的意义：jpg 扩展名 + MZ 头 = 伪装的可执行文件
+    #[test]
+    fn flags_exec_hidden_as_image() {
+        assert_eq!(type_conflict("jpg", "exe"), Some("hidden-exec"));
+        assert_eq!(type_conflict("pdf", "exe"), Some("hidden-exec"));
+        assert_eq!(type_conflict("png", "lnk"), Some("hidden-exec"));
+    }
+
+    #[test]
+    fn flags_archive_hidden_as_image() {
+        assert_eq!(type_conflict("jpg", "zip"), Some("hidden-archive"));
+    }
+
+    #[test]
+    fn does_not_flag_normal_cases() {
+        assert_eq!(type_conflict("jpg", "jpg"), None);
+        assert_eq!(type_conflict("png", "png"), None);
+        assert_eq!(type_conflict("zip", "zip"), None);
+        assert_eq!(type_conflict("exe", "exe"), None);
+        // 未知扩展名不该乱报
+        assert_eq!(type_conflict("xyz", "exe"), None);
+        // 文本文件本来就认不出类型，不该报
+        assert_eq!(type_conflict("txt", "exe"), Some("hidden-exec")); // txt 属 doc 类，确实该报
+    }
+}
+
+#[cfg(test)]
+mod sniff_integration {
+    use super::*;
+    use std::io::Write;
+
+    /// 端到端：造一个压缩包，里面同时放「伪装成 jpg 的 exe」和「正常 png」，
+    /// 验证前者被抓出来、后者不误报。
+    #[test]
+    fn scan_zip_flags_disguised_executable() {
+        let path = std::env::temp_dir().join("sm_zip_sniff_test.zip");
+
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+
+            // 照片.jpg —— 内容却是 MZ（exe 头）
+            w.start_file("照片.jpg", opts).unwrap();
+            w.write_all(&[0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]).unwrap();
+
+            // 报告.pdf —— 内容却是 PK（zip 头），图种
+            w.start_file("报告.pdf", opts).unwrap();
+            w.write_all(&[0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]).unwrap();
+
+            // 真 png —— 不该报
+            w.start_file("真图.png", opts).unwrap();
+            w.write_all(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00]).unwrap();
+
+            w.finish().unwrap();
+        }
+
+        let scan = scan_zip(&path, EncMode::Auto, 100).unwrap();
+        let find = |n: &str| scan.entries.iter().find(|e| e.name == n).unwrap();
+
+        let jpg = find("照片.jpg");
+        assert_eq!(jpg.real_type, "exe");
+        assert!(jpg.risk.contains(&"hidden-exec".to_string()), "照片.jpg 应被判为伪装的可执行文件");
+
+        let pdf = find("报告.pdf");
+        assert!(pdf.risk.contains(&"hidden-archive".to_string()), "报告.pdf 应被判为图种");
+
+        let png = find("真图.png");
+        assert!(!png.risk.iter().any(|r| r.starts_with("hidden")), "正常图片不该误报");
+
+        assert_eq!(scan.risks.hidden_exec, 1);
+        assert_eq!(scan.risks.hidden_archive, 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }
