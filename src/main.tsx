@@ -10,6 +10,7 @@ import { initPrefs } from "../../../packages/i18n/prefs";
 import App from "./App";
 
 import "../../../packages/covenant/covenant.css";
+import "../../../packages/i18n/prefs.css";
 import { mountCovenant } from "../../../packages/covenant/Covenant";
 
 // 在首帧前应用主题与语言，并从外壳拉取 Shadowmoon 家族共享的偏好
