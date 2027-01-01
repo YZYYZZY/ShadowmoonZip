@@ -2989,7 +2989,7 @@ version = "0.1.0"
 
 [[package]]
 name = "shadowmoon-zip"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "encoding_rs",
  "flate2",
